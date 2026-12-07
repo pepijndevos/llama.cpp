@@ -767,7 +767,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
-        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
+        const bool nvidia_ok = GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc);
+        const bool rdna_ok   = amd_wmma_available(cc) && Q->ne[0] <= 256;
+        if (!((nvidia_ok || rdna_ok) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
         float logit_softcap = 0.0f;
