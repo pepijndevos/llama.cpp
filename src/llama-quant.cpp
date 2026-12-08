@@ -2718,7 +2718,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     const double global_bpw = 8.0 * (double)budget_bytes / (double)total_elements;
     for (auto & tn : all_tensors) {
         const std::string tensor_name = ggml_get_name(tn.w->tensor);
-        if (tensor_name.find("ffn_down.weight") != std::string::npos) {
+        if (tensor_name.find("ffn_down.weight") != std::string::npos ||
+            tensor_name.find("ffn_down_exps.weight") != std::string::npos) {
             if (global_bpw < boost_taper) {
                 for (auto & candidate : tn.candidates) { candidate.error *= 1.0 + std::pow(2.0, 3.0 - candidate.bpw); }
             } else {
