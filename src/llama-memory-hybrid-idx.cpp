@@ -35,6 +35,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                  uint32_t   n_rs_seq,
                      bool   rs_replay,
                      bool   offload,
+                     bool   offload_attn,
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
@@ -45,7 +46,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         no_alloc,
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
-        n_seq_max, n_rs_seq, rs_replay, offload, unified,
+        n_seq_max, n_rs_seq, rs_replay, offload, offload_attn, unified,
         filter_attn, filter_recr),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {

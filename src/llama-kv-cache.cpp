@@ -80,8 +80,9 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
-    model(model), hparams(hparams), v_trans(v_trans),
+                     bool   is_indexer,
+                     bool   offload_rot) :
+    model(model), hparams(hparams), v_trans(v_trans), offload(offload), offload_rot(offload_rot),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
@@ -387,7 +388,9 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            const auto buft = offload_rot
+                ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il))
+                : ggml_backend_buffer_get_type(cache->buffer);
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
@@ -1274,6 +1277,10 @@ bool llama_kv_cache::get_has_shift() const {
     }
 
     return result;
+}
+
+bool llama_kv_cache::is_offload() const {
+    return offload;
 }
 
 ggml_type llama_kv_cache::type_k() const {
@@ -3189,6 +3196,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+bool llama_kv_cache_context::is_offload() const {
+    return kv->is_offload();
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

@@ -1009,6 +1009,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     return sel;
 }
 
+// Gather only the QSA-selected rows from a host-RAM KV cache into a compact contiguous tensor
+// [n_embd_head, n_head_kv, n_res, n_groups] of the same quantized type (no dequantization).
+// Dead/padded slots (sel_rows < 0) are zero-filled and masked out by -inf in sel.
+static void qsa_gather_kv_rows(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(userdata);
+
+    const ggml_tensor * kv       = dst->src[0]; // [n_embd_head, n_head_kv, n_kv, 1]
+    const ggml_tensor * sel_rows = dst->src[1]; // I32 [n_res, n_groups]
+
+    const int64_t n_kv     = kv->ne[2];
+    const int64_t n_res    = dst->ne[2];
+    const int64_t n_groups = dst->ne[3];
+    const int64_t total    = n_res * n_groups;
+
+    const int64_t i0 = (total * ith) / nth;
+    const int64_t i1 = (total * (ith + 1)) / nth;
+
+    const size_t cell_bytes = dst->nb[2];
+    const size_t src_stride = kv->nb[2];
+    GGML_ASSERT(cell_bytes <= src_stride);
+
+    const char * src_base = (const char *) kv->data;
+    char *       dst_base = (char *) dst->data;
+
+    for (int64_t idx = i0; idx < i1; ++idx) {
+        const int64_t g = idx / n_res;
+        const int64_t e = idx % n_res;
+
+        const int32_t row = *(const int32_t *)((const char *) sel_rows->data + e*sel_rows->nb[0] + g*sel_rows->nb[1]);
+        char * dst_cell = dst_base + e*dst->nb[2] + g*dst->nb[3];
+
+        if (row >= 0 && row < n_kv) {
+            memcpy(dst_cell, src_base + (size_t) row*src_stride, cell_bytes);
+        } else {
+            memset(dst_cell, 0, cell_bytes);
+        }
+    }
+}
+
 // Dense GQA self-attention over the cells that the QSA mask keeps.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -1031,14 +1070,51 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
     }
 
+    // When LLAMA_QWEN4_KV_HOST keeps mem_attn in host RAM while compute runs on GPU, resolve
+    // the layer's GPU backend so flash attention still runs on GPU (gathering only the selected
+    // rows on decode/MTP, or staging a single layer transiently on prefill).
+    const auto * mctx_cur = inp->mctx;
+    const bool host_kv = !mctx_cur->is_offload() && cparams.offload_kqv && cparams.flash_attn;
+    ggml_backend_t dev_backend = nullptr;
+    if (host_kv && sched != nullptr) {
+        auto * dev_layer = model.dev_layer(il);
+        const int n_backends = ggml_backend_sched_get_n_backends(sched);
+        for (int i = 0; i < n_backends; ++i) {
+            auto * b = ggml_backend_sched_get_backend(sched, i);
+            if (b != backend_cpu && ggml_backend_get_device(b) == dev_layer) {
+                dev_backend = b;
+                break;
+            }
+        }
+    }
+
+    ggml_tensor * q = q_cur;
+    const int64_t n_tokens = q->ne[2];
+    int64_t n_group = 0;
+    if (sel_rows) {
+        n_group = sel->ne[1]/sel_rows->ne[1];
+        GGML_ASSERT(sel->ne[1] == n_group*sel_rows->ne[1]);
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], n_group, 1, sel_rows->ne[1]);
+        cb(sel, "kq_mask_qsa", il);
+
+        // pad the queries to whole groups, the padding rows see no cells and are dropped
+        // decode pads by 0 rows: every graph then has the nodes of the reserved prompt graph and reuses its allocation,
+        // where a view of q in place of the pad would let q's memory be reused before the attention reads it
+        // Build and expand before the host KV store so q_pad stays in the GPU split before CPU cpy/gather.
+        q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
+        cb(q, "q_qsa", il);
+    }
+
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     // expand k later to enable rope fusion which directly writes into k-v cache
-    ggml_build_forward_expand(gf, q_cur);
+    if (sel_rows) {
+        ggml_build_forward_expand(gf, sel_rows);
+        ggml_build_forward_expand(gf, sel);
+    }
+    ggml_build_forward_expand(gf, q);
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
-
-    const auto * mctx_cur = inp->mctx;
 
     // store to KV cache
     {
@@ -1049,26 +1125,39 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
-    ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = nullptr;
     if (sel_rows) {
         // one slice per group of tokens over the group's list of cells, K/V are shared by the slices
-        const int64_t n_group  = sel->ne[1]/sel_rows->ne[1];
-        const int64_t n_tokens = q->ne[2];
-        GGML_ASSERT(k->ne[3] == 1 && sel->ne[1] == n_group*sel_rows->ne[1]);
-        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], n_group, 1, sel_rows->ne[1]);
-        cb(sel, "kq_mask_qsa", il);
+        GGML_ASSERT(k->ne[3] == 1);
 
-        // pad the queries to whole groups, the padding rows see no cells and are dropped
-        // decode pads by 0 rows: every graph then has the nodes of the reserved prompt graph and reuses its allocation,
-        // where a view of q in place of the pad would let q's memory be reused before the attention reads it
-        q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
-        cb(q, "q_qsa", il);
+        if (host_kv && n_group == 1 && dev_backend != nullptr) {
+            GGML_ASSERT(v->nb[1] <= v->nb[2]);
 
-        cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+            ggml_tensor * k_args[] = { k, sel_rows };
+            ggml_tensor * k_g = ggml_custom_4d(ctx0, k->type, k->ne[0], k->ne[1], sel_rows->ne[0], sel_rows->ne[1],
+                    k_args, 2, qsa_gather_kv_rows, GGML_N_TASKS_MAX, nullptr);
+            cb(k_g, "k_qsa_gather", il);
+
+            ggml_tensor * v_args[] = { v, sel_rows };
+            ggml_tensor * v_g = ggml_custom_4d(ctx0, v->type, v->ne[0], v->ne[1], sel_rows->ne[0], sel_rows->ne[1],
+                    v_args, 2, qsa_gather_kv_rows, GGML_N_TASKS_MAX, nullptr);
+            cb(v_g, "v_qsa_gather", il);
+
+            if (backend_cpu != nullptr) {
+                ggml_backend_sched_set_tensor_backend(sched, k_g, backend_cpu);
+                ggml_backend_sched_set_tensor_backend(sched, v_g, backend_cpu);
+            }
+
+            ggml_build_forward_expand(gf, k_g);
+            ggml_build_forward_expand(gf, v_g);
+
+            cur = build_attn_mha(q, k_g, v_g, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
+        } else {
+            cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
+        }
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
     } else {
         // the selection replaces the kq_mask: split it into the streams of the K view
@@ -1077,7 +1166,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
         cb(sel, "kq_mask_qsa", il);
 
-        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il, nullptr, nullptr, dev_backend);
     }
     cb(cur, "kqv_out", il);
 

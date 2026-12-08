@@ -27,6 +27,7 @@ llama_memory_hybrid::llama_memory_hybrid(
                  uint32_t   n_rs_seq,
                      bool   rs_replay,
                      bool   offload,
+                     bool   offload_attn,
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
@@ -39,7 +40,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         type_k,
         type_v,
         v_trans,
-        offload,
+        offload_attn,
         unified,
         kv_size,
         n_seq_max,
@@ -50,7 +51,10 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr
+        nullptr,
+        "",
+        false,
+        offload
     )),
     mem_recr(new llama_memory_recurrent(
         model,

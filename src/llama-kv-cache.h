@@ -116,7 +116,9 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // keep Hadamard rotation matrices on the layer's device even when KV storage is on host
+                       bool   offload_rot = false);
 
     ~llama_kv_cache() = default;
 
@@ -162,6 +164,7 @@ public:
     uint32_t get_n_stream() const;
 
     bool get_has_shift() const;
+    bool is_offload() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -294,6 +297,8 @@ private:
     };
 
     bool v_trans = true;  // the value tensor is transposed
+    const bool offload = true;
+    const bool offload_rot = false;
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
@@ -428,6 +433,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    bool     is_offload() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

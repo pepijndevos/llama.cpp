@@ -3233,6 +3233,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* n_rs_seq          */ cparams.n_rs_seq,
                     /* rs_replay         */ cparams.rs_replay,
                     /* offload           */ cparams.offload_kqv,
+                    /* offload_attn      */ cparams.offload_kqv,
                     /* unified           */ cparams.kv_unified,
                     /* filter_attn       */ std::move(filter_attn),
                     /* filter_recr       */ std::move(filter_recr),
@@ -3526,6 +3527,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
+                        bool offload_attn = cparams.offload_kqv;
+                        if (arch == LLM_ARCH_QWEN4EXP && offload_attn && cparams.flash_attn) {
+                            const char * env_kv_host = getenv("LLAMA_QWEN4_KV_HOST");
+                            if (env_kv_host != nullptr && atoi(env_kv_host) != 0) {
+                                offload_attn = false;
+                                LLAMA_LOG_INFO("%s: LLAMA_QWEN4_KV_HOST enabled - keeping QSA KV cache in host RAM (indexer & recurrent states stay on GPU)\n", __func__);
+                            }
+                        }
+
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
@@ -3543,6 +3553,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* n_rs_seq          */ cparams.n_rs_seq,
                             /* rs_replay         */ cparams.rs_replay,
                             /* offload           */ cparams.offload_kqv,
+                            /* offload_attn      */ offload_attn,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
@@ -3564,6 +3575,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* n_rs_seq          */ cparams.n_rs_seq,
                             /* rs_replay         */ cparams.rs_replay,
                             /* offload           */ cparams.offload_kqv,
+                            /* offload_attn      */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
