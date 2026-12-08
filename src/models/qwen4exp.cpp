@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-qsa-lru.h"
 
 #include <algorithm>
 #include <array>
@@ -1017,9 +1018,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 //   [n_u_max + 1 .. n_u_max + n_total] : mapped_rows [n_res, n_groups] indexing unique_rows (or -1)
 // Since n_u_max = min(n_kv, n_sel * n_groups), overflow is mathematically impossible (100% bit-exact).
 static void qsa_build_union_rows(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
-    GGML_UNUSED(ith);
     GGML_UNUSED(nth);
     GGML_UNUSED(userdata);
+    if (ith != 0) {
+        return;
+    }
 
     const ggml_tensor * sel_rows = dst->src[0]; // I32 [n_res, n_groups]
     const ggml_tensor * kv       = dst->src[1]; // [n_embd_head, n_head_kv, n_kv, 1]
@@ -1108,6 +1111,179 @@ static void qsa_build_union_rows(struct ggml_tensor * dst, int ith, int nth, voi
             fprintf(stderr, "[qsa_union_stats] calls=%lld n_groups=%lld n_u_max=%lld avg_unique=%.1f max_unique=%lld (vs raw=%lld)\n",
                     (long long) c, (long long) n_groups, (long long) n_u_max,
                     (double) s_sum_u.load() / (double) c, (long long) s_max_u.load(), (long long) total);
+        }
+    }
+}
+
+// Prefill / non-LRU write invalidation: evict any LRU slots whose host KV cells were overwritten.
+static void qsa_lru_invalidate(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+
+    auto * ls = (llama_qsa_kv_lru::layer_state *) userdata;
+    if (ls != nullptr) {
+        ls->invalidate_idxs(dst->src[0]);
+    }
+    if (dst->data) {
+        *(int32_t *) dst->data = 0;
+    }
+}
+
+// Plan VRAM hot-row LRU lookups/evictions for a QSA decode/MTP verify step, emit mapped_rows
+// [n_res, n_groups] pointing into ls->k_gpu / ls->v_gpu, and pack only cache misses into
+// contiguous DMA runs in ls->parent->k_stages/v_stages for sched_copy_experts to upload.
+static void qsa_lru_plan(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+
+    auto * ls = (llama_qsa_kv_lru::layer_state *) userdata;
+    GGML_ASSERT(ls != nullptr && ls->parent != nullptr);
+
+    const ggml_tensor * sel_rows = dst->src[0]; // I32 [n_res, n_groups]
+    const ggml_tensor * k_idxs   = dst->src[1]; // I64 [n_tokens]
+    const ggml_tensor * k_host   = dst->src[2]; // [n_embd_head, n_head_kv, n_kv, 1]
+    const ggml_tensor * v_host   = dst->src[3]; // [n_embd_head, n_head_kv, n_kv, 1]
+
+    const int64_t n_kv     = k_host->ne[2];
+    const int64_t n_res    = sel_rows->ne[0];
+    const int64_t n_groups = sel_rows->ne[1];
+    const int32_t n_slots  = ls->n_slots;
+
+    if (ls->last_k_ptr != k_host->data) {
+        ls->reset_entries();
+        ls->last_k_ptr = k_host->data;
+    }
+    if ((int64_t) ls->row_to_slot.size() < n_kv) {
+        ls->row_to_slot.resize((size_t) n_kv, -1);
+    }
+
+    // 1. Invalidate any host KV cells written by cpy_k / cpy_v on this step
+    ls->invalidate_idxs(k_idxs);
+
+    // 2. Two-pass clock LRU: Pass 1 pins all cache hits for this step so Pass 2 cannot evict them
+    const uint64_t tick = ++ls->step_tick;
+    int32_t * mapped = (int32_t *) dst->data;
+    int64_t n_hits   = 0;
+    int64_t n_misses = 0;
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const char * col = (const char *) sel_rows->data + g * sel_rows->nb[1];
+        int32_t *    out = mapped + g * n_res;
+        for (int64_t e = 0; e < n_res; ++e) {
+            const int32_t row = *(const int32_t *)(col + e * sel_rows->nb[0]);
+            if (row < 0 || row >= n_kv) {
+                out[e] = -1;
+                continue;
+            }
+            const int32_t s = ls->row_to_slot[(size_t) row];
+            if (s >= 0) {
+                ls->slot_stamp[(size_t) s] = tick;
+                out[e] = s;
+                ++n_hits;
+            } else {
+                out[e] = -2;
+            }
+        }
+    }
+
+    ls->miss_pairs.clear();
+    ls->miss_runs.clear();
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const char * col = (const char *) sel_rows->data + g * sel_rows->nb[1];
+        int32_t *    out = mapped + g * n_res;
+        for (int64_t e = 0; e < n_res; ++e) {
+            if (out[e] != -2) {
+                continue;
+            }
+            const int32_t row = *(const int32_t *)(col + e * sel_rows->nb[0]);
+            int32_t s = ls->row_to_slot[(size_t) row];
+            if (s >= 0) {
+                // Already assigned by an earlier token in this same verify batch
+                out[e] = s;
+                ++n_hits;
+                continue;
+            }
+
+            // Clock-hand eviction skipping slots pinned in the current step
+            int32_t hand = ls->clock_hand;
+            int32_t scanned = 0;
+            while (ls->slot_stamp[(size_t) hand] == tick) {
+                if (++hand == n_slots) {
+                    hand = 0;
+                }
+                GGML_ASSERT(++scanned < n_slots && "QSA VRAM LRU slots exhausted by single step");
+            }
+            s = hand;
+            ls->clock_hand = (hand + 1 == n_slots) ? 0 : hand + 1;
+
+            const int32_t old_row = ls->slot_to_row[(size_t) s];
+            if (old_row >= 0 && (size_t) old_row < ls->row_to_slot.size()) {
+                ls->row_to_slot[(size_t) old_row] = -1;
+            }
+            ls->slot_to_row[(size_t) s]   = row;
+            ls->row_to_slot[(size_t) row] = s;
+            ls->slot_stamp[(size_t) s]    = tick;
+            out[e] = s;
+            ls->miss_pairs.emplace_back(s, row);
+            ++n_misses;
+        }
+    }
+
+    // 3. Sort misses by destination slot, coalesce into contiguous DMA runs, and pack into pinned staging buffers
+    if (!ls->miss_pairs.empty()) {
+        std::sort(ls->miss_pairs.begin(), ls->miss_pairs.end(),
+                [](const auto & a, const auto & b) { return a.first < b.first; });
+
+        uint8_t * k_stage = ls->parent->k_stages[ls->dev].ptr;
+        uint8_t * v_stage = ls->parent->v_stages[ls->dev].ptr;
+        const size_t k_row   = ls->k_gpu->nb[2];
+        const size_t v_row   = ls->v_gpu->nb[2];
+        const size_t k_sstr  = k_host->nb[2];
+        const size_t v_sstr  = v_host->nb[2];
+        const char * k_base  = (const char *) k_host->data;
+        const char * v_base  = (const char *) v_host->data;
+
+        int32_t stage_idx = 0;
+        for (size_t i = 0; i < ls->miss_pairs.size(); ++i) {
+            const int32_t dst_slot = ls->miss_pairs[i].first;
+            const int32_t src_row  = ls->miss_pairs[i].second;
+
+            memcpy(k_stage + (size_t) stage_idx * k_row, k_base + (size_t) src_row * k_sstr, k_row);
+            memcpy(v_stage + (size_t) stage_idx * v_row, v_base + (size_t) src_row * v_sstr, v_row);
+
+            if (!ls->miss_runs.empty() &&
+                ls->miss_runs.back().dst_slot + ls->miss_runs.back().count == dst_slot) {
+                ls->miss_runs.back().count++;
+            } else {
+                ls->miss_runs.push_back({ dst_slot, 1, stage_idx });
+            }
+            ++stage_idx;
+        }
+    }
+
+    static const bool log_stats = std::getenv("LLAMA_QWEN4_KV_LRU_STATS") != nullptr &&
+                                  std::getenv("LLAMA_QWEN4_KV_LRU_STATS")[0] == '1';
+    if (log_stats) {
+        static std::atomic<int64_t> s_calls{0};
+        static std::atomic<int64_t> s_hits{0};
+        static std::atomic<int64_t> s_misses{0};
+        static std::atomic<int64_t> s_runs{0};
+        const int64_t c = ++s_calls;
+        s_hits   += n_hits;
+        s_misses += n_misses;
+        s_runs   += (int64_t) ls->miss_runs.size();
+        if (c % 200 == 0) {
+            const int64_t th = s_hits.load();
+            const int64_t tm = s_misses.load();
+            const double  hr = (th + tm) > 0 ? 100.0 * (double) th / (double) (th + tm) : 0.0;
+            fprintf(stderr, "[qsa_lru_stats] calls=%lld hit_rate=%.2f%% avg_misses=%.1f avg_runs=%.1f (last: misses=%lld runs=%zu)\n",
+                    (long long) c, hr, (double) tm / (double) c, (double) s_runs.load() / (double) c,
+                    (long long) n_misses, ls->miss_runs.size());
         }
     }
 }
@@ -1227,12 +1403,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_build_forward_expand(gf, k_cur);
 
     // store to KV cache
+    ggml_tensor * k_idxs_node = inp->get_k_idxs();
+    ggml_tensor * cpy_k_node  = nullptr;
+    ggml_tensor * cpy_v_node  = nullptr;
     {
-        const auto & k_idxs = inp->get_k_idxs();
         const auto & v_idxs = inp->get_v_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+        cpy_k_node = mctx_cur->cpy_k(ctx0, k_cur, k_idxs_node, il);
+        cpy_v_node = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
+        ggml_build_forward_expand(gf, cpy_k_node);
+        ggml_build_forward_expand(gf, cpy_v_node);
     }
 
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
@@ -1252,37 +1432,81 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             const int64_t n_total  = n_res * n_groups;
             const int64_t n_u_max  = std::max<int64_t>(1, std::min<int64_t>(n_kv, std::min<int64_t>(n_total, std::max<int64_t>(n_sel, 1) * n_groups)));
 
-            ggml_tensor * u_args[] = { sel_rows, k };
-            ggml_tensor * union_pack = ggml_custom_4d(ctx0, GGML_TYPE_I32, n_u_max + 1 + n_total, 1, 1, 1,
-                    u_args, 2, qsa_build_union_rows, 1, nullptr);
-            cb(union_pack, "qsa_union_pack", il);
-
-            ggml_tensor * unique_rows = ggml_view_2d(ctx0, union_pack, n_u_max, 1, n_u_max * sizeof(int32_t), 0);
-            ggml_tensor * mapped_rows = ggml_view_2d(ctx0, union_pack, n_res, n_groups, n_res * sizeof(int32_t), (n_u_max + 1) * sizeof(int32_t));
-            cb(mapped_rows, "qsa_mapped_rows", il);
-
-            ggml_tensor * k_args[] = { k, unique_rows };
-            ggml_tensor * k_u = ggml_custom_4d(ctx0, k->type, k->ne[0], k->ne[1], n_u_max, 1,
-                    k_args, 2, qsa_gather_kv_rows, GGML_N_TASKS_MAX, nullptr);
-            cb(k_u, "k_qsa_gather", il);
-
-            ggml_tensor * v_args[] = { v, unique_rows };
-            ggml_tensor * v_u = ggml_custom_4d(ctx0, v->type, v->ne[0], v->ne[1], n_u_max, 1,
-                    v_args, 2, qsa_gather_kv_rows, GGML_N_TASKS_MAX, nullptr);
-            cb(v_u, "v_qsa_gather", il);
-
-            if (backend_cpu != nullptr) {
-                ggml_backend_sched_set_tensor_backend(sched, union_pack, backend_cpu);
-                ggml_backend_sched_set_tensor_backend(sched, k_u, backend_cpu);
-                ggml_backend_sched_set_tensor_backend(sched, v_u, backend_cpu);
+            llama_qsa_kv_lru::layer_state * ls = nullptr;
+            if (qsa_kv_lru != nullptr && n_u_max <= qsa_kv_lru->n_slots) {
+                ls = qsa_kv_lru->get_or_init_layer(il, k->type, v->type, k->ne[0], k->ne[1], model.dev_layer(il));
             }
 
-            ggml_build_forward_expand(gf, union_pack);
-            ggml_build_forward_expand(gf, k_u);
-            ggml_build_forward_expand(gf, v_u);
+            if (ls != nullptr) {
+                ggml_tensor * lru_args[] = { sel_rows, k_idxs_node, k, v, cpy_k_node, cpy_v_node };
+                ggml_tensor * mapped_rows = ggml_custom_4d(ctx0, GGML_TYPE_I32, n_res, n_groups, 1, 1,
+                        lru_args, 6, qsa_lru_plan, 1, ls);
+                ggml_format_name(mapped_rows, "qsa_lru_rows-%d", il);
+                cb(mapped_rows, "qsa_lru_rows", il);
 
-            cur = build_attn_mha(q, k_u, v_u, sel, mapped_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
+                if (backend_cpu != nullptr) {
+                    ggml_backend_sched_set_tensor_backend(sched, mapped_rows, backend_cpu);
+                }
+                ggml_build_forward_expand(gf, mapped_rows);
+
+                cur = build_attn_mha(q, ls->k_gpu, ls->v_gpu, sel, mapped_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
+            } else {
+                if (qsa_kv_lru != nullptr) {
+                    if (auto * inv_ls = qsa_kv_lru->find_layer(il)) {
+                        ggml_tensor * inv_args[] = { k_idxs_node, cpy_k_node, cpy_v_node };
+                        ggml_tensor * inv = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1,
+                                inv_args, 3, qsa_lru_invalidate, 1, inv_ls);
+                        if (backend_cpu != nullptr) {
+                            ggml_backend_sched_set_tensor_backend(sched, inv, backend_cpu);
+                        }
+                        ggml_build_forward_expand(gf, inv);
+                    }
+                }
+                ggml_tensor * u_args[] = { sel_rows, k };
+                ggml_tensor * union_pack = ggml_custom_4d(ctx0, GGML_TYPE_I32, n_u_max + 1 + n_total, 1, 1, 1,
+                        u_args, 2, qsa_build_union_rows, 1, nullptr);
+                cb(union_pack, "qsa_union_pack", il);
+
+                ggml_tensor * unique_rows = ggml_view_2d(ctx0, union_pack, n_u_max, 1, n_u_max * sizeof(int32_t), 0);
+                ggml_tensor * mapped_rows = ggml_view_2d(ctx0, union_pack, n_res, n_groups, n_res * sizeof(int32_t), (n_u_max + 1) * sizeof(int32_t));
+                cb(mapped_rows, "qsa_mapped_rows", il);
+
+                ggml_tensor * k_args[] = { k, unique_rows };
+                ggml_tensor * k_u = ggml_custom_4d(ctx0, k->type, k->ne[0], k->ne[1], n_u_max, 1,
+                        k_args, 2, qsa_gather_kv_rows, GGML_N_TASKS_MAX, nullptr);
+                ggml_format_name(k_u, "k_qsa_gather-%d", il);
+                cb(k_u, "k_qsa_gather", il);
+
+                ggml_tensor * v_args[] = { v, unique_rows };
+                ggml_tensor * v_u = ggml_custom_4d(ctx0, v->type, v->ne[0], v->ne[1], n_u_max, 1,
+                        v_args, 2, qsa_gather_kv_rows, GGML_N_TASKS_MAX, nullptr);
+                ggml_format_name(v_u, "v_qsa_gather-%d", il);
+                cb(v_u, "v_qsa_gather", il);
+
+                if (backend_cpu != nullptr) {
+                    ggml_backend_sched_set_tensor_backend(sched, union_pack, backend_cpu);
+                    ggml_backend_sched_set_tensor_backend(sched, k_u, backend_cpu);
+                    ggml_backend_sched_set_tensor_backend(sched, v_u, backend_cpu);
+                }
+
+                ggml_build_forward_expand(gf, union_pack);
+                ggml_build_forward_expand(gf, k_u);
+                ggml_build_forward_expand(gf, v_u);
+
+                cur = build_attn_mha(q, k_u, v_u, sel, mapped_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
+            }
         } else {
+            if (host_kv && qsa_kv_lru != nullptr) {
+                if (auto * inv_ls = qsa_kv_lru->find_layer(il)) {
+                    ggml_tensor * inv_args[] = { k_idxs_node, cpy_k_node, cpy_v_node };
+                    ggml_tensor * inv = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1,
+                            inv_args, 3, qsa_lru_invalidate, 1, inv_ls);
+                    if (backend_cpu != nullptr) {
+                        ggml_backend_sched_set_tensor_backend(sched, inv, backend_cpu);
+                    }
+                    ggml_build_forward_expand(gf, inv);
+                }
+            }
             cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
         }
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);

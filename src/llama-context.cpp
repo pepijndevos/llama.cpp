@@ -9,6 +9,7 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-qsa-lru.h"
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
@@ -605,6 +606,14 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        if (model.arch == LLM_ARCH_QWEN4EXP && cparams.offload_kqv && cparams.flash_attn) {
+            const int32_t lru_slots = llama_qsa_kv_lru::env_slots(cparams.n_ctx);
+            if (lru_slots > 0) {
+                qsa_kv_lru = std::make_unique<llama_qsa_kv_lru>(lru_slots);
+                LLAMA_LOG_INFO("%s: enabled QSA VRAM hot-row LRU cache (%d slots/layer)\n", __func__, lru_slots);
+            }
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -628,6 +637,7 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    qsa_kv_lru.reset();
 
     if (n_phase_switch > 0) {
         LLAMA_LOG_INFO("%s: %d switches of the compute buffers between the pp and the tg phase, %.2f ms in all\n", __func__, n_phase_switch, t_phase_switch);
@@ -3398,6 +3408,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.qsa_kv_lru  =*/ qsa_kv_lru.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -3471,6 +3482,11 @@ ggml_status llama_context::graph_compute(
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
+    // VRAM hot-row LRU cache for LLAMA_QWEN4_KV_HOST: upload mapped_rows + coalesced miss runs
+    if (lctx->qsa_kv_lru && lctx->qsa_kv_lru->copy_and_upload(backend, src, dst)) {
+        return true;
+    }
+
     // Partial H2D upload for LLAMA_QWEN4_KV_HOST deduplicated union gather:
     // copy only the exact dynamic [0 .. n_unique - 1] rows written into k_u / v_u.
     if (src->op == GGML_OP_CUSTOM && src->ne[3] == 1 &&
@@ -3481,7 +3497,6 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const int64_t n_copy   = std::max<int64_t>(1, std::min<int64_t>((int64_t) n_unique, n_u_max));
         const size_t  n_bytes  = (size_t) n_copy * src->nb[2];
         ggml_backend_tensor_set_async(backend, dst, src->data, 0, n_bytes);
-        ggml_backend_synchronize(backend);
         return true;
     }
 
