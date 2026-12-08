@@ -1271,6 +1271,59 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     }
 
     if (it == buf_ctx->split_state_cache.end()) {
+        // Iteratively pre-populate uncached ancestors in post-order to avoid overflowing
+        // the call stack on deep graphs (e.g. 40+ layer models queried at output/h_nextn
+        // after split_state_cache invalidation).
+        static thread_local bool in_prewarm = false;
+        if (!in_prewarm && (ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || tensor->view_src != nullptr)) {
+            struct prewarm_guard {
+                bool & flag;
+                prewarm_guard(bool & f) : flag(f) { flag = true; }
+                ~prewarm_guard() { flag = false; }
+            } guard(in_prewarm);
+
+            struct frame {
+                const ggml_tensor * t;
+                bool                as;
+                bool                expanded;
+            };
+            std::vector<frame> stack;
+            stack.push_back({tensor, assume_sync, false});
+            while (!stack.empty()) {
+                frame f = stack.back();
+                stack.pop_back();
+                if (!f.t || !f.t->buffer || !ggml_backend_buffer_is_meta(f.t->buffer)) {
+                    continue;
+                }
+                auto * f_buf_ctx = (ggml_backend_meta_buffer_context *) f.t->buffer->context;
+                const std::pair f_key = std::make_pair(f.t, f.as);
+                auto f_it = f_buf_ctx->split_state_cache.find(f_key);
+                if (f_it != f_buf_ctx->split_state_cache.end()) {
+                    if (memcmp(f_it->second.second, (const char *) f.t, sizeof(f_it->second.second)) == 0) {
+                        continue;
+                    }
+                    f_buf_ctx->split_state_cache.clear();
+                }
+                if (!f.expanded) {
+                    if (ggml_nelements(f.t) > 0 &&
+                        (ggml_backend_buffer_get_usage(f.t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || f.t->view_src != nullptr)) {
+                        stack.push_back({f.t, f.as, true});
+                        if (f.t->op == GGML_OP_NONE && f.t->view_src != nullptr && f.t->view_src != f.t) {
+                            stack.push_back({f.t->view_src, f.as, false});
+                        }
+                        for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+                            if (f.t->src[i] != nullptr && f.t->src[i] != f.t) {
+                                stack.push_back({f.t->src[i], true, false});
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if (f.t != tensor || f.as != assume_sync) {
+                    ggml_backend_meta_get_split_state(stc, f.t, f.as);
+                }
+            }
+        }
         buf_ctx->split_state_cache[key].first = calculate_split_state();
         memcpy(buf_ctx->split_state_cache[key].second, tensor, sizeof(buf_ctx->split_state_cache[key].second));
         if (buf_ctx->debug > 0) {
@@ -2014,6 +2067,7 @@ struct ggml_backend_meta_context {
         std::vector<cgraph_config>           cgraphs;
         std::vector<ggml_tensor *>           nodes;
         std::vector<ggml_backend_buffer_ptr> bufs;
+        ggml_backend_buffer_ptr              host_buf;
 
         backend_config(ggml_backend_t backend, const size_t n_reduce_steps) : backend(backend) {
             bufs.resize(n_reduce_steps);
@@ -2030,6 +2084,7 @@ struct ggml_backend_meta_context {
     size_t                      max_subgraphs = 0;
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
+    bool                        all_same_reg  = true;
 
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
@@ -2053,10 +2108,20 @@ struct ggml_backend_meta_context {
         name += ")";
 
         if (n_devs > 1) {
-            ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
-                ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_init");
-            if (comm_init != nullptr) {
-                comm_ctx = comm_init(simple_backends.data(), simple_backends.size());
+            ggml_backend_reg_t reg0 = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
+            all_same_reg = true;
+            for (size_t i = 1; i < n_devs; i++) {
+                if (ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[i])) != reg0) {
+                    all_same_reg = false;
+                    break;
+                }
+            }
+            if (all_same_reg) {
+                ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
+                    reg0, "ggml_backend_comm_init");
+                if (comm_init != nullptr) {
+                    comm_ctx = comm_init(simple_backends.data(), simple_backends.size());
+                }
             }
         }
         if (comm_ctx != nullptr) {
@@ -2075,6 +2140,8 @@ struct ggml_backend_meta_context {
             comm_free(comm_ctx);
         }
         for (auto & bc : backend_configs) {
+            bc.host_buf.reset();
+            bc.bufs.clear();
             ggml_backend_free(bc.backend);
         }
     }
@@ -2687,6 +2754,98 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_SUCCESS;
     };
 
+    // Fast host-staged parallel all-reduce for heterogeneous backends (e.g. CUDA + HIP):
+    // uses per-device pinned host buffers so all D2H copies overlap, sums on CPU, then overlaps all H2D copies.
+    auto allreduce_host = [&](size_t i) -> bool {
+        ggml_tensor * node0 = backend_ctx->backend_configs[0].cgraphs[i].cgraph_main->nodes[
+            backend_ctx->backend_configs[0].cgraphs[i].cgraph_main->n_nodes - 1];
+        if (node0->type != GGML_TYPE_F32) {
+            return false;
+        }
+        const size_t nbytes = ggml_nbytes(node0);
+        if (nbytes == 0) {
+            return true;
+        }
+        const int64_t nelem = ggml_nelements(node0);
+
+        std::vector<ggml_tensor *> nodes(n_backends);
+        std::vector<float *>       hptrs(n_backends);
+        std::vector<bool>          active(n_backends, false);
+        for (size_t j = 0; j < n_backends; j++) {
+            auto & bcj = backend_ctx->backend_configs[j];
+            ggml_tensor * node = bcj.cgraphs[i].cgraph_main->nodes[bcj.cgraphs[i].cgraph_main->n_nodes - 1];
+            if (node->type != GGML_TYPE_F32 || ggml_nbytes(node) != nbytes || !ggml_is_contiguous(node)) {
+                return false;
+            }
+            nodes[j] = node;
+            active[j] = (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+        }
+
+        const size_t alloc_size = std::max(backend_ctx->max_tmp_size, nbytes);
+        for (size_t j = 0; j < n_backends; j++) {
+            auto & bcj = backend_ctx->backend_configs[j];
+            if (!bcj.host_buf || ggml_backend_buffer_get_size(bcj.host_buf.get()) < alloc_size) {
+                ggml_backend_synchronize(bcj.backend);
+                ggml_backend_dev_t dev = ggml_backend_get_device(bcj.backend);
+                ggml_backend_buffer_type_t hbuft = ggml_backend_dev_host_buffer_type(dev);
+                if (hbuft == nullptr) {
+                    hbuft = ggml_backend_cpu_buffer_type();
+                }
+                bcj.host_buf.reset(ggml_backend_buft_alloc_buffer(hbuft, alloc_size));
+                if (!bcj.host_buf) {
+                    return false;
+                }
+            }
+            hptrs[j] = (float *) ggml_backend_buffer_get_base(bcj.host_buf.get());
+        }
+
+        // Queue all D2H transfers in parallel before synchronizing any device
+        for (size_t j = 0; j < n_backends; j++) {
+            if (active[j]) {
+                ggml_backend_tensor_get_async(backend_ctx->backend_configs[j].backend, nodes[j], hptrs[j], 0, nbytes);
+            }
+        }
+        // Synchronize all devices (even inactive ones, so any prior async H2D from host_buf[j] has finished)
+        for (size_t j = 0; j < n_backends; j++) {
+            ggml_backend_synchronize(backend_ctx->backend_configs[j].backend);
+        }
+
+        size_t j_first = n_backends;
+        for (size_t j = 0; j < n_backends; j++) {
+            if (active[j]) {
+                j_first = j;
+                break;
+            }
+        }
+        if (j_first == n_backends) {
+            j_first = 0;
+            memset(hptrs[0], 0, nbytes);
+        } else {
+            float * dst = hptrs[j_first];
+            for (size_t j = j_first + 1; j < n_backends; j++) {
+                if (!active[j]) {
+                    continue;
+                }
+                const float * src = hptrs[j];
+                for (int64_t k = 0; k < nelem; k++) {
+                    dst[k] += src[k];
+                }
+            }
+        }
+
+        for (size_t j = 0; j < n_backends; j++) {
+            if (j != j_first) {
+                memcpy(hptrs[j], hptrs[j_first], nbytes);
+            }
+        }
+
+        // Queue all H2D broadcasts in parallel from each device's own pinned host buffer
+        for (size_t j = 0; j < n_backends; j++) {
+            ggml_backend_tensor_set_async(backend_ctx->backend_configs[j].backend, nodes[j], hptrs[j], 0, nbytes);
+        }
+        return true;
+    };
+
 
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
         for (size_t j = 0; j < n_backends; j++) {
@@ -2708,6 +2867,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
                 }
                 backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
+            } else if (!backend_ctx->all_same_reg) {
+                backend_allreduce_success = allreduce_host(i);
             }
 
             if (!backend_allreduce_success) {
