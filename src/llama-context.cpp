@@ -394,6 +394,9 @@ llama_context::llama_context(
     }
 
     cparams.phase_bufs = params.phase_bufs;
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.ctx_other != nullptr) {
+        n_tokens_tg_min = params.ctx_other->get_cparams().n_outputs_max;
+    }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
     cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
@@ -815,15 +818,21 @@ void llama_context::sched_reserve() {
     {
         const bool has_dev = std::any_of(backend_buft.begin(), backend_buft.end(), [](ggml_backend_buffer_type_t b) { return !ggml_backend_buft_is_host(b); });
 
-        // a DFlash draft decodes one block per sequence (its n_outputs_max is n_batch)
+        // a DFlash draft decodes one block per sequence (its n_outputs_max is n_batch);
+        // an MTP draft catches up on target verify batches (up to n_tokens_tg_min / ctx_state_src's n_outputs_max tokens)
         const bool     dflash = model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_block_size > 0;
-        const uint32_t n_tg   = dflash ? model.hparams.dflash_block_size*cparams.n_seq_max : cparams.n_outputs_max;
+        const uint32_t n_mtp_tg = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP
+            ? std::max(n_tokens_tg_min, cparams.ctx_state_src ? cparams.ctx_state_src->get_cparams().n_outputs_max : 0u)
+            : 0u;
+        const uint32_t n_tg   = dflash ? model.hparams.dflash_block_size*cparams.n_seq_max
+                              : std::max(cparams.n_outputs_max, n_mtp_tg);
 
         // one sequence: prompt and generation ubatches do not alternate (several sequences can mix them in every batch)
         n_tokens_tg = std::min(n_tg, n_tokens);
-        phase_on    = cparams.phase_bufs && has_dev && !model.no_alloc() && !cparams.pipeline_parallel && !cparams.training && n_tokens_tg < n_tokens &&
-                      cparams.n_seq_max == 1;
-        phase_tg    = false;
+        phase_on       = cparams.phase_bufs && has_dev && !model.no_alloc() && !cparams.pipeline_parallel && !cparams.training && n_tokens_tg < n_tokens &&
+                         cparams.n_seq_max == 1;
+        phase_tg       = false;
+        phase_released = false;
 
         phase_size_pp.assign(backend_ptrs.size(), SIZE_MAX);
         phase_size_tg.assign(backend_ptrs.size(), SIZE_MAX);
@@ -1001,6 +1010,11 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+
+    // when --phase-buffers is active, do not leave the large pp compute buffer pinned at rest
+    if (phase_on) {
+        release_transient_vram();
+    }
 }
 
 void llama_context::synchronize() {
@@ -1942,8 +1956,25 @@ bool llama_context::ubatch_tg(const llama_ubatch & ubatch, const llama_memory_co
     return ubatch.n_tokens <= n_tokens_tg;
 }
 
+static size_t llama_trim_backend_pools(const std::vector<ggml_backend_t> & backends) {
+    using trim_fn_t = size_t (*)(ggml_backend_t);
+    size_t freed = 0;
+    for (auto * backend : backends) {
+        auto * dev = ggml_backend_get_device(backend);
+        auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (!reg) {
+            continue;
+        }
+        auto * trim_fn = (trim_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_trim_pools");
+        if (trim_fn) {
+            freed += trim_fn(backend);
+        }
+    }
+    return freed;
+}
+
 void llama_context::phase_set(bool tg) {
-    if (tg == phase_tg) {
+    if (tg == phase_tg && !phase_released) {
         return;
     }
     const int64_t t0 = ggml_time_us();
@@ -1953,7 +1984,7 @@ void llama_context::phase_set(bool tg) {
         const size_t s = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
         size0 += phase_size_pp[i] != SIZE_MAX ? s : 0;
         // the next tg phase starts with the sizes this one reached
-        if (!tg && phase_size_tg[i] != SIZE_MAX) {
+        if (!tg && !phase_released && phase_size_tg[i] != SIZE_MAX) {
             phase_size_tg[i] = std::max(phase_size_tg[i], s);
         }
     }
@@ -1965,8 +1996,10 @@ void llama_context::phase_set(bool tg) {
     if (!ggml_backend_sched_resize_buffers(sched.get(), tg ? phase_size_tg.data() : phase_size_pp.data())) {
         LLAMA_LOG_WARN("%s: a compute buffer of the %s phase was not allocated, the next graph reserves it\n", __func__, tg ? "tg" : "pp");
     }
+    const size_t pool_freed = tg ? llama_trim_backend_pools(backend_ptrs) : 0;
     gf_res_prev_active = nullptr;
-    phase_tg = tg;
+    phase_tg       = tg;
+    phase_released = false;
 
     size_t size1 = 0;
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -1975,8 +2008,34 @@ void llama_context::phase_set(bool tg) {
     const double ms = (ggml_time_us() - t0)/1000.0;
     n_phase_switch++;
     t_phase_switch += ms;
-    LLAMA_LOG_INFO("%s: %s phase, device compute buffers %.2f -> %.2f MiB in %.2f ms (%.2f ms of it the wait for the queued work)\n", __func__,
-            tg ? "tg" : "pp", size0/1048576.0, size1/1048576.0, ms, (t1 - t0)/1000.0);
+    LLAMA_LOG_INFO("%s: %s phase, device compute buffers %.2f -> %.2f MiB (pool trimmed %.2f MiB) in %.2f ms (%.2f ms of it the wait for the queued work)\n", __func__,
+            tg ? "tg" : "pp", size0/1048576.0, size1/1048576.0, pool_freed/1048576.0, ms, (t1 - t0)/1000.0);
+}
+
+void llama_context::release_transient_vram() {
+    if (!sched) {
+        return;
+    }
+    size_t size0 = 0;
+    std::vector<size_t> sizes(backend_ptrs.size(), SIZE_MAX);
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        if (!ggml_backend_buft_is_host(backend_buft[i])) {
+            size0 += ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+            sizes[i] = 0;
+        }
+    }
+    for (auto * backend : backend_ptrs) {
+        ggml_backend_synchronize(backend);
+    }
+    if (size0 > 0) {
+        ggml_backend_sched_resize_buffers(sched.get(), sizes.data());
+        gf_res_prev_active = nullptr;
+        phase_released     = true;
+    }
+    const size_t pool_freed = llama_trim_backend_pools(backend_ptrs);
+    if (size0 > 0 || pool_freed > 0) {
+        LLAMA_LOG_INFO("%s: released %.2f MiB device compute buffers, trimmed %.2f MiB backend pools\n", __func__, size0/1048576.0, pool_freed/1048576.0);
+    }
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -3310,7 +3369,8 @@ ggml_cgraph * llama_context::graph_reserve(
         }
     } else {
         // the buffers can grow to the reserve: the next tg ubatch switches again
-        phase_tg = false;
+        phase_tg       = false;
+        phase_released = false;
         if (!ggml_backend_sched_reserve(sched.get(), gf)) {
             GGML_ASSERT(!sizes);
             LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
@@ -5457,4 +5517,14 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+void llama_context_release_transient_vram(struct llama_context * ctx) {
+    if (ctx) {
+        ctx->release_transient_vram();
+    }
+}
+
+bool llama_context_phase_bufs_enabled(const struct llama_context * ctx) {
+    return ctx ? ctx->phase_bufs_enabled() : false;
 }

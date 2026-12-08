@@ -176,3 +176,9 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// release device compute buffers and trim backend scratch pools so another subsystem (e.g. mtmd, draft/MTP) can borrow VRAM
+LLAMA_API void llama_context_release_transient_vram(struct llama_context * ctx);
+
+// whether per-phase compute buffers (--phase-buffers) are active on this context
+LLAMA_API bool llama_context_phase_bufs_enabled(const struct llama_context * ctx);

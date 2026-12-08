@@ -1958,6 +1958,10 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        if (slot.ctx_dft && llama_context_phase_bufs_enabled(slot.ctx_dft)) {
+            llama_context_release_transient_vram(slot.ctx_dft);
+        }
+
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task

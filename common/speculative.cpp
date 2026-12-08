@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -2171,6 +2172,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             auto * mem_dft = llama_get_memory(ctx_dft);
 
+            // when --phase-buffers is active, avoid overlapping target and MTP PP compute buffers
+            const bool swap_pp_bufs = llama_context_phase_bufs_enabled(ctx_tgt) &&
+                                      n_tokens > (int32_t) n_seq * (this->params.n_max + 1);
+            if (swap_pp_bufs) {
+                llama_context_release_transient_vram(ctx_tgt);
+            }
+
             bool ok = true;
             for (int head = 0; head < n_mtp_layers; ++head) {
                 if (chain_heads) {
@@ -2191,6 +2199,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     ok = false;
                     break;
                 }
+            }
+
+            if (swap_pp_bufs) {
+                llama_context_release_transient_vram(ctx_dft);
             }
 
             if (chain_heads) {
@@ -3263,6 +3275,11 @@ common_speculative_init_result::common_speculative_init_result(
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
 
+    // release target's transient PP compute buffers while reserving the draft/MTP context
+    if (llama_context_phase_bufs_enabled(ctx_tgt)) {
+        llama_context_release_transient_vram(ctx_tgt);
+    }
+
     std::string model_path;
     if (has_draft) {
         model_path = params.speculative.draft.mparams.path;
@@ -3282,6 +3299,10 @@ common_speculative_init_result::common_speculative_init_result(
             return;
         }
 
+        if (llama_context_phase_bufs_enabled(ctx_dft)) {
+            llama_context_release_transient_vram(ctx_dft);
+        }
+
         pimpl->context.reset(ctx_dft);
     } else if (spec_mtp) {
         model_path = params.model.path;
@@ -3292,6 +3313,10 @@ common_speculative_init_result::common_speculative_init_result(
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);
             return;
+        }
+
+        if (llama_context_phase_bufs_enabled(ctx_dft)) {
+            llama_context_release_transient_vram(ctx_dft);
         }
 
         pimpl->context.reset(ctx_dft);
