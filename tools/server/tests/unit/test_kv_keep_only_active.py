@@ -385,3 +385,52 @@ def test_restore_spill_lru_order():
     assert res.body["timings"]["cache_n"] >= 100
     assert res.body["timings"]["prompt_n"] <= 5
     assert "__TEST_TAG_PROMPT_CACHE_RESTORE__" not in log.drain()
+
+
+def test_restore_retry_preserves_target_under_ram_limit():
+    global server
+    server.n_slots = 2
+    server.n_ctx = 1600
+    server.cache_ram = 1
+    server.no_cache_idle_slots = True
+    server.override_kv = "llama.context_length=int:1600"
+    server.start()
+    log = LogReader(server.log_path)
+
+    t0, t1 = _distinct_tokens(2)
+    prompt_a = [t0] * 1000
+    prompt_b = [t1] * 900
+
+    # Put prompt_a in slot 0, then spill it to RAM cache via prompt_b on slot 1.
+    # Neither prompt fits together in KV (1000 + 900 > 1600) nor together in 1 MiB RAM.
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "id_slot": 0,
+        "n_predict": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_b,
+        "id_slot": 1,
+        "n_predict": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    log.drain()
+
+    # Restoring prompt_a must spill slot 1 without evicting prompt_a from RAM cache mid-retry.
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a + [t0] * 10,
+        "id_slot": 0,
+        "n_predict": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    restore_log = log.drain()
+    assert "exceeds available cache size limit" in restore_log
+    assert "retrying prompt restore after spilling idle slot" in restore_log
+    assert "__TEST_TAG_PROMPT_CACHE_RESTORE__" in restore_log
+    assert res.body["timings"]["cache_n"] >= 1000
+    assert res.body["timings"]["prompt_n"] <= 10

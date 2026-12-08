@@ -91,6 +91,9 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // entry protected from eviction while a restore is in progress
+    const server_prompt_cache_state * pinned = nullptr;
+
     size_t size() const;
 
     size_t n_tokens() const;

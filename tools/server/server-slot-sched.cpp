@@ -99,16 +99,23 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+    const size_t pinned_size    = pinned ? pinned->size() : 0;
+    const size_t avail_size     = limit_size > pinned_size ? limit_size - pinned_size : 0;
 
-    // skip over-limit entries to avoid disturbing the cache
-    if (limit_size > 0 && state_size_new > limit_size) {
-        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
-                state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+    // skip over-limit entries to avoid disturbing the cache (or evicting the pinned restore target)
+    if (limit_size > 0 && state_size_new > avail_size) {
+        SRV_WRN(" - prompt state size %.3f MiB exceeds available cache size limit %.3f MiB, skipping\n",
+                state_size_new / (1024.0 * 1024.0), avail_size / (1024.0 * 1024.0));
         return nullptr;
     }
 
     // remove any cached prompts that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
+        if (&(*it) == pinned) {
+            ++it;
+            continue;
+        }
+
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
@@ -122,11 +129,16 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
-        while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
+        for (auto it = states.begin(); it != states.end() && size() + state_size_new > limit_size; ) {
+            if (&(*it) == pinned) {
+                ++it;
+                continue;
+            }
 
-            states.pop_front();
+            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
+                    it->size() / (1024.0 * 1024.0));
+
+            it = states.erase(it);
         }
     }
 
@@ -266,6 +278,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         prompt = std::move(it_best->prompt);
 
+        if (&(*it_best) == pinned) {
+            pinned = nullptr;
+        }
+
         states.erase(it_best);
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
@@ -276,10 +292,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
 void server_prompt_cache::update() {
     if (limit_size > 0) {
-        while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+        for (auto it = states.begin(); it != states.end() && size() > limit_size; ) {
+            if (&(*it) == pinned) {
+                ++it;
+                continue;
+            }
 
-            states.pop_front();
+            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", it->size() / (1024.0 * 1024.0));
+
+            it = states.erase(it);
         }
     }
 
@@ -290,11 +311,16 @@ void server_prompt_cache::update() {
     const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;
 
     if (limit_tokens > 0) {
-        while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
+        for (auto it = states.begin(); it != states.end() && n_tokens() > limit_tokens_cur; ) {
+            if (&(*it) == pinned) {
+                ++it;
+                continue;
+            }
 
-            states.pop_front();
+            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
+                    limit_tokens, limit_tokens_cur, it->size() / (1024.0 * 1024.0));
+
+            it = states.erase(it);
         }
     }
 

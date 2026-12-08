@@ -1873,9 +1873,14 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
-
         const auto lora = get_task_lora(task);
+
+        // pin the target entry so saving outgoing or spilled slots cannot evict it before restore
+        int lcp = 0;
+        const auto it_target = prompt_cache->find_better(slot.prompt, task.tokens, lora, lcp);
+        prompt_cache->pinned = it_target != prompt_cache->states.cend() ? &(*it_target) : nullptr;
+
+        slot.prompt_save(*prompt_cache);
 
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
@@ -1895,6 +1900,7 @@ private:
             }
         }
 
+        prompt_cache->pinned = nullptr;
         prompt_cache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
