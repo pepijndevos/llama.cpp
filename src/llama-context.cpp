@@ -3471,6 +3471,20 @@ ggml_status llama_context::graph_compute(
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
+    // Partial H2D upload for LLAMA_QWEN4_KV_HOST deduplicated union gather:
+    // copy only the exact dynamic [0 .. n_unique - 1] rows written into k_u / v_u.
+    if (src->op == GGML_OP_CUSTOM && src->ne[3] == 1 &&
+        src->src[1] != nullptr && src->src[1]->view_src != nullptr && src->src[1]->view_offs == 0 &&
+        (strncmp(src->name, "k_qsa_gather", 12) == 0 || strncmp(src->name, "v_qsa_gather", 12) == 0)) {
+        const int64_t n_u_max  = src->ne[2];
+        const int32_t n_unique = ((const int32_t *) src->src[1]->view_src->data)[n_u_max];
+        const int64_t n_copy   = std::max<int64_t>(1, std::min<int64_t>((int64_t) n_unique, n_u_max));
+        const size_t  n_bytes  = (size_t) n_copy * src->nb[2];
+        ggml_backend_tensor_set_async(backend, dst, src->data, 0, n_bytes);
+        ggml_backend_synchronize(backend);
+        return true;
+    }
+
     // the slot maps of the MoE cache
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
         return true;

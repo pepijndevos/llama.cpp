@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
@@ -1009,9 +1010,111 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     return sel;
 }
 
+// Deduplicate QSA sel_rows [n_res, n_groups] into a compact exact shared row list packed in
+// dst [n_u_max + 1 + n_res*n_groups]:
+//   [0 .. n_u_max - 1]                 : unique_rows (valid rows in [0 .. n_unique - 1])
+//   [n_u_max]                          : n_unique (exact dynamic count >= 1 for partial H2D copy)
+//   [n_u_max + 1 .. n_u_max + n_total] : mapped_rows [n_res, n_groups] indexing unique_rows (or -1)
+// Since n_u_max = min(n_kv, n_sel * n_groups), overflow is mathematically impossible (100% bit-exact).
+static void qsa_build_union_rows(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(ith);
+    GGML_UNUSED(nth);
+    GGML_UNUSED(userdata);
+
+    const ggml_tensor * sel_rows = dst->src[0]; // I32 [n_res, n_groups]
+    const ggml_tensor * kv       = dst->src[1]; // [n_embd_head, n_head_kv, n_kv, 1]
+
+    const int64_t n_kv     = kv->ne[2];
+    const int64_t n_res    = sel_rows->ne[0];
+    const int64_t n_groups = sel_rows->ne[1];
+    const int64_t total    = n_res * n_groups;
+    const int64_t n_u_max  = dst->ne[0] - total - 1;
+    GGML_ASSERT(n_u_max >= 1);
+
+    int32_t * unique_rows = (int32_t *) dst->data;
+    int32_t * count_out   = unique_rows + n_u_max;
+    int32_t * mapped_rows = count_out + 1;
+
+    // Power-of-two hash table sized >= 4 * n_u_max for <25% load factor
+    size_t ht_cap = 256;
+    while (ht_cap < (size_t) n_u_max * 4) {
+        ht_cap <<= 1;
+    }
+
+    thread_local std::vector<int32_t>  ht_key;
+    thread_local std::vector<int32_t>  ht_val;
+    thread_local std::vector<uint32_t> ht_gen;
+    thread_local uint32_t              cur_gen = 0;
+
+    if (ht_key.size() < ht_cap) {
+        ht_key.assign(ht_cap, 0);
+        ht_val.assign(ht_cap, 0);
+        ht_gen.assign(ht_cap, 0);
+        cur_gen = 0;
+    }
+    if (++cur_gen == 0) {
+        std::fill(ht_gen.begin(), ht_gen.end(), 0);
+        cur_gen = 1;
+    }
+
+    const size_t   mask     = ht_cap - 1;
+    const uint32_t gen      = cur_gen;
+    int32_t        n_unique = 0;
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const char * col = (const char *) sel_rows->data + g * sel_rows->nb[1];
+        int32_t *    out = mapped_rows + g * n_res;
+        for (int64_t e = 0; e < n_res; ++e) {
+            const int32_t row = *(const int32_t *)(col + e * sel_rows->nb[0]);
+            if (row < 0 || row >= n_kv) {
+                out[e] = -1;
+                continue;
+            }
+            size_t h = ((uint32_t) row * 2654435761u) & mask;
+            while (ht_gen[h] == gen && ht_key[h] != row) {
+                h = (h + 1) & mask;
+            }
+            if (ht_gen[h] == gen) {
+                out[e] = ht_val[h];
+            } else {
+                GGML_ASSERT(n_unique < n_u_max);
+                const int32_t u = n_unique++;
+                ht_gen[h] = gen;
+                ht_key[h] = row;
+                ht_val[h] = u;
+                unique_rows[u] = row;
+                out[e] = u;
+            }
+        }
+    }
+
+    if (n_unique == 0) {
+        unique_rows[0] = -1;
+        n_unique = 1;
+    }
+    *count_out = n_unique;
+
+    static const bool log_stats = std::getenv("LLAMA_QWEN4_KV_HOST_STATS") != nullptr &&
+                                  std::getenv("LLAMA_QWEN4_KV_HOST_STATS")[0] == '1';
+    if (log_stats) {
+        static std::atomic<int64_t> s_calls{0};
+        static std::atomic<int64_t> s_sum_u{0};
+        static std::atomic<int64_t> s_max_u{0};
+        const int64_t c = ++s_calls;
+        s_sum_u += n_unique;
+        int64_t prev_max = s_max_u.load();
+        while (n_unique > prev_max && !s_max_u.compare_exchange_weak(prev_max, n_unique)) {}
+        if (c % 100 == 0) {
+            fprintf(stderr, "[qsa_union_stats] calls=%lld n_groups=%lld n_u_max=%lld avg_unique=%.1f max_unique=%lld (vs raw=%lld)\n",
+                    (long long) c, (long long) n_groups, (long long) n_u_max,
+                    (double) s_sum_u.load() / (double) c, (long long) s_max_u.load(), (long long) total);
+        }
+    }
+}
+
 // Gather only the QSA-selected rows from a host-RAM KV cache into a compact contiguous tensor
 // [n_embd_head, n_head_kv, n_res, n_groups] of the same quantized type (no dequantization).
-// Dead/padded slots (sel_rows < 0) are zero-filled and masked out by -inf in sel.
+// When sel_rows is the unique_rows view of qsa_union_pack, only [0 .. n_unique - 1] is gathered.
 static void qsa_gather_kv_rows(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     GGML_UNUSED(userdata);
 
@@ -1021,7 +1124,14 @@ static void qsa_gather_kv_rows(struct ggml_tensor * dst, int ith, int nth, void 
     const int64_t n_kv     = kv->ne[2];
     const int64_t n_res    = dst->ne[2];
     const int64_t n_groups = dst->ne[3];
-    const int64_t total    = n_res * n_groups;
+    int64_t       total    = n_res * n_groups;
+
+    if (n_groups == 1 && sel_rows->view_src != nullptr && sel_rows->view_offs == 0) {
+        const int32_t n_unique = ((const int32_t *) sel_rows->view_src->data)[n_res];
+        if (n_unique >= 1 && n_unique < total) {
+            total = n_unique;
+        }
+    }
 
     const int64_t i0 = (total * ith) / nth;
     const int64_t i1 = (total * (ith + 1)) / nth;
@@ -1136,25 +1246,42 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         if (host_kv && n_group == 1 && dev_backend != nullptr) {
             GGML_ASSERT(v->nb[1] <= v->nb[2]);
 
-            ggml_tensor * k_args[] = { k, sel_rows };
-            ggml_tensor * k_g = ggml_custom_4d(ctx0, k->type, k->ne[0], k->ne[1], sel_rows->ne[0], sel_rows->ne[1],
-                    k_args, 2, qsa_gather_kv_rows, GGML_N_TASKS_MAX, nullptr);
-            cb(k_g, "k_qsa_gather", il);
+            const int64_t n_res    = sel_rows->ne[0];
+            const int64_t n_groups = sel_rows->ne[1];
+            const int64_t n_kv     = k->ne[2];
+            const int64_t n_total  = n_res * n_groups;
+            const int64_t n_u_max  = std::max<int64_t>(1, std::min<int64_t>(n_kv, std::min<int64_t>(n_total, std::max<int64_t>(n_sel, 1) * n_groups)));
 
-            ggml_tensor * v_args[] = { v, sel_rows };
-            ggml_tensor * v_g = ggml_custom_4d(ctx0, v->type, v->ne[0], v->ne[1], sel_rows->ne[0], sel_rows->ne[1],
+            ggml_tensor * u_args[] = { sel_rows, k };
+            ggml_tensor * union_pack = ggml_custom_4d(ctx0, GGML_TYPE_I32, n_u_max + 1 + n_total, 1, 1, 1,
+                    u_args, 2, qsa_build_union_rows, 1, nullptr);
+            cb(union_pack, "qsa_union_pack", il);
+
+            ggml_tensor * unique_rows = ggml_view_2d(ctx0, union_pack, n_u_max, 1, n_u_max * sizeof(int32_t), 0);
+            ggml_tensor * mapped_rows = ggml_view_2d(ctx0, union_pack, n_res, n_groups, n_res * sizeof(int32_t), (n_u_max + 1) * sizeof(int32_t));
+            cb(mapped_rows, "qsa_mapped_rows", il);
+
+            ggml_tensor * k_args[] = { k, unique_rows };
+            ggml_tensor * k_u = ggml_custom_4d(ctx0, k->type, k->ne[0], k->ne[1], n_u_max, 1,
+                    k_args, 2, qsa_gather_kv_rows, GGML_N_TASKS_MAX, nullptr);
+            cb(k_u, "k_qsa_gather", il);
+
+            ggml_tensor * v_args[] = { v, unique_rows };
+            ggml_tensor * v_u = ggml_custom_4d(ctx0, v->type, v->ne[0], v->ne[1], n_u_max, 1,
                     v_args, 2, qsa_gather_kv_rows, GGML_N_TASKS_MAX, nullptr);
-            cb(v_g, "v_qsa_gather", il);
+            cb(v_u, "v_qsa_gather", il);
 
             if (backend_cpu != nullptr) {
-                ggml_backend_sched_set_tensor_backend(sched, k_g, backend_cpu);
-                ggml_backend_sched_set_tensor_backend(sched, v_g, backend_cpu);
+                ggml_backend_sched_set_tensor_backend(sched, union_pack, backend_cpu);
+                ggml_backend_sched_set_tensor_backend(sched, k_u, backend_cpu);
+                ggml_backend_sched_set_tensor_backend(sched, v_u, backend_cpu);
             }
 
-            ggml_build_forward_expand(gf, k_g);
-            ggml_build_forward_expand(gf, v_g);
+            ggml_build_forward_expand(gf, union_pack);
+            ggml_build_forward_expand(gf, k_u);
+            ggml_build_forward_expand(gf, v_u);
 
-            cur = build_attn_mha(q, k_g, v_g, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
+            cur = build_attn_mha(q, k_u, v_u, sel, mapped_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
         } else {
             cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
         }
