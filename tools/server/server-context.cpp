@@ -2077,7 +2077,7 @@ private:
 
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
-            bool use_backend_sampling = task.params.sampling.backend_sampling;
+            bool use_backend_sampling = common_sampler_backend_sampling_ready(slot.smpl.get());
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
@@ -4875,6 +4875,10 @@ private:
 
             common_sampler_accept(slot.smpl.get(), id, true);
 
+            if (slot.smpl && !common_sampler_backend_sampling_ready(slot.smpl.get())) {
+                llama_set_sampler_bypass(slot.ctx_tgt, slot.id, true);
+            }
+
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
 
@@ -4957,6 +4961,14 @@ private:
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
+                // If a lazy grammar just triggered during speculative acceptance, bypass backend sampling
+                // immediately without mutating/recapturing the CUDA graph — including before any
+                // checkpoint-restore replay so the replay computes full CPU logits for the newly constrained bonus token.
+                const bool grammar_just_triggered = !common_sampler_backend_sampling_ready(slot.smpl.get());
+                if (grammar_just_triggered) {
+                    llama_set_sampler_bypass(slot.ctx_tgt, slot.id, true);
+                }
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
