@@ -501,6 +501,19 @@ static void test_server_prompt_cache_pin(testing & t) {
         t.assert_equal("token limit evicted b2 only", (size_t) 1, cache.states.size());
         t.assert_true("pinned a survived token limit", &cache.states.front() == a);
     });
+
+    t.test("pin_guard clears pinned on scope exit", [&](testing & t) {
+        server_prompt_cache cache(1, 0);
+        auto p_a = make_prompt(100, 10);
+        auto * a = cache.alloc(p_a, 100 * 1024, 0);
+        t.assert_true("alloc a", a != nullptr);
+
+        {
+            const server_prompt_cache::pin_guard pin(cache, a);
+            t.assert_true("pinned inside scope", cache.pinned == a);
+        }
+        t.assert_true("unpinned after scope", cache.pinned == nullptr);
+    });
 }
 
 static void test_lora_helpers(testing & t) {

@@ -194,7 +194,7 @@ def test_spill_lru_victim():
     assert res.status_code == 200
     log.drain()
 
-    # Slot 2 needs 200 cells, exceeding n_ctx=512; oldest idle slot (1) must spill, not slot 0.
+    # Slot 2 needs 200 cells (3 x 200 > n_ctx=512); oldest idle slot (1) must spill, not slot 0.
     res = server.make_request("POST", "/completion", data={
         "prompt": prompt_c,
         "id_slot": 2,
@@ -433,4 +433,56 @@ def test_restore_retry_preserves_target_under_ram_limit():
     assert "retrying prompt restore after spilling idle slot" in restore_log
     assert "__TEST_TAG_PROMPT_CACHE_RESTORE__" in restore_log
     assert res.body["timings"]["cache_n"] >= 1000
+    assert res.body["timings"]["prompt_n"] <= 10
+
+
+def test_restore_retry_keeps_pinned_target_over_earlier_short_prefix():
+    global server
+    server.n_slots = 4
+    server.n_ctx = 512
+    server.cache_ram = 100
+    server.no_cache_idle_slots = True
+    server.override_kv = "llama.context_length=int:512"
+    server.start()
+    log = LogReader(server.log_path)
+
+    t0, t1, t2 = _distinct_tokens(3)
+    prompt_e  = [t0] * 100 + [t2]
+    prompt_t  = [t0] * 280 + [t1] * 20
+    prompt_s0 = [t0] * 150 + [t2] * 30
+    prompt_b  = [t2] * 280
+    prompt_q  = [t0] * 280 + [t2] * 10
+
+    # E (slot 1, oldest) + T (slot 2) fit in 512; S0 (slot 0) spills LRU E to front of RAM cache;
+    # B (slot 3) then spills LRU T behind E in RAM cache, leaving S0 (180) + B (280) in VRAM.
+    for prompt, id_slot in [
+        (prompt_e,  1),
+        (prompt_t,  2),
+        (prompt_s0, 0),
+        (prompt_b,  3),
+    ]:
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "id_slot": id_slot,
+            "n_predict": 1,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+
+    log.drain()
+
+    # For Q on slot 0 (holding S0): T beats S0 while E does not, so T is pinned.
+    # Try 1 fails because slot 3 holds B (300 + 280 > 512); after prompt_clear() + spilling B,
+    # retry must still restore pinned T (cache_n >= 280) instead of switching to earlier entry E (100).
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_q,
+        "id_slot": 0,
+        "n_predict": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    restore_log = log.drain()
+    assert "retrying prompt restore after spilling idle slot" in restore_log
+    assert "__TEST_TAG_PROMPT_CACHE_RESTORE__" in restore_log
+    assert res.body["timings"]["cache_n"] >= 280
     assert res.body["timings"]["prompt_n"] <= 10

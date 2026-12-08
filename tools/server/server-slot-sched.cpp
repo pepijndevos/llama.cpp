@@ -233,7 +233,19 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
     int lcp_best = 0;
 
-    const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
+    auto it_found = states.cend();
+    if (pinned != nullptr) {
+        // restore the exact entry pinned before spilling so retries cannot switch to a weaker match
+        for (auto it = states.cbegin(); it != states.cend(); ++it) {
+            if (&(*it) == pinned) {
+                it_found = it;
+                lcp_best = it->prompt.tokens.get_common_prefix(tokens_new);
+                break;
+            }
+        }
+    } else {
+        it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
+    }
 
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
     const auto it_best = states.erase(it_found, it_found);
