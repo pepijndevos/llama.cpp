@@ -1876,31 +1876,33 @@ private:
         const auto lora = get_task_lora(task);
 
         // pin the target entry so saving outgoing or spilled slots cannot evict it before restore
-        int lcp = 0;
-        const auto it_target = prompt_cache->find_better(slot.prompt, task.tokens, lora, lcp);
-        prompt_cache->pinned = it_target != prompt_cache->states.cend() ? &(*it_target) : nullptr;
+        {
+            int lcp = 0;
+            const auto it_target = prompt_cache->find_better(slot.prompt, task.tokens, lora, lcp);
+            const server_prompt_cache::pin_guard pin(*prompt_cache,
+                    it_target != prompt_cache->states.cend() ? &(*it_target) : nullptr);
 
-        slot.prompt_save(*prompt_cache);
+            slot.prompt_save(*prompt_cache);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-            slot.prompt_clear();
+            if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                slot.prompt_clear();
 
-            // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
-            // the cache entry is kept on failure, so spill idle slots by LRU and retry
-            if (params_base.kv_unified) {
-                while (try_clear_idle_slots(slot.id, "prompt restore")) {
-                    SLT_INF(slot, "%s", "retrying prompt restore after spilling idle slot\n");
+                // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
+                // the cache entry is kept on failure, so spill idle slots by LRU and retry
+                if (params_base.kv_unified) {
+                    while (try_clear_idle_slots(slot.id, "prompt restore")) {
+                        SLT_INF(slot, "%s", "retrying prompt restore after spilling idle slot\n");
 
-                    if (slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-                        break;
+                        if (slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                            break;
+                        }
+
+                        slot.prompt_clear();
                     }
-
-                    slot.prompt_clear();
                 }
             }
         }
 
-        prompt_cache->pinned = nullptr;
         prompt_cache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
@@ -1928,7 +1930,8 @@ private:
             return false;
         }
 
-        SRV_WRN("spilling LRU idle slot %d with %zu tokens (t_last = %" PRId64 ", reason: %s)\n",
+        SRV_WRN("%s LRU idle slot %d with %zu tokens (t_last = %" PRId64 ", reason: %s)\n",
+                prompt_cache ? "spilling" : "purging",
                 victim->id, victim->prompt.tokens.size(), victim->t_last_used, reason);
 
         cache_idle_slot(*victim);

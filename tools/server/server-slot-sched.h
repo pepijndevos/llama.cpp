@@ -94,6 +94,21 @@ struct server_prompt_cache {
     // entry protected from eviction while a restore is in progress
     const server_prompt_cache_state * pinned = nullptr;
 
+    struct pin_guard {
+        server_prompt_cache & cache;
+
+        pin_guard(server_prompt_cache & c, const server_prompt_cache_state * p) : cache(c) {
+            cache.pinned = p;
+        }
+
+        ~pin_guard() {
+            cache.pinned = nullptr;
+        }
+
+        pin_guard(const pin_guard &) = delete;
+        pin_guard & operator=(const pin_guard &) = delete;
+    };
+
     size_t size() const;
 
     size_t n_tokens() const;
