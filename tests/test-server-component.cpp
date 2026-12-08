@@ -408,6 +408,101 @@ static void test_server_prompt_reuse(testing & t) {
     });
 }
 
+static void test_server_prompt_cache_pin(testing & t) {
+    auto make_prompt = [](llama_token base, size_t n) {
+        llama_tokens toks(n);
+        for (size_t i = 0; i < n; i++) {
+            toks[i] = base + (llama_token) i;
+        }
+        server_prompt res;
+        res.tokens = server_tokens(toks, false);
+        return res;
+    };
+
+    const size_t mib = 1024ull * 1024ull;
+
+    t.test("alloc skips when new entry cannot fit with pinned", [&](testing & t) {
+        server_prompt_cache cache(1, 0);
+        auto p_a = make_prompt(100, 10);
+        auto p_b = make_prompt(200, 10);
+        auto p_c = make_prompt(300, 10);
+
+        auto * a = cache.alloc(p_a, 600 * 1024, 0);
+        auto * b = cache.alloc(p_b, 300 * 1024, 0);
+        t.assert_true("alloc a", a != nullptr);
+        t.assert_true("alloc b", b != nullptr);
+
+        cache.pinned = a;
+
+        // c (600 KiB) cannot fit alongside pinned a (600 KiB) in 1 MiB, so alloc skips without evicting a or b
+        auto * c = cache.alloc(p_c, 600 * 1024, 0);
+        t.assert_true("alloc c skipped", c == nullptr);
+        t.assert_equal("both a and b preserved", (size_t) 2, cache.states.size());
+        t.assert_true("pinned a still front", &cache.states.front() == a);
+    });
+
+    t.test("alloc evicts non-pinned entry to make room", [&](testing & t) {
+        server_prompt_cache cache(1, 0);
+        auto p_a = make_prompt(100, 10);
+        auto p_b = make_prompt(200, 10);
+        auto p_c = make_prompt(300, 10);
+
+        auto * a = cache.alloc(p_a, 400 * 1024, 0);
+        auto * b = cache.alloc(p_b, 400 * 1024, 0);
+        t.assert_true("alloc a", a != nullptr);
+        t.assert_true("alloc b", b != nullptr);
+
+        cache.pinned = a;
+
+        // c (500 KiB) fits with a (400 KiB) in 1 MiB once b is evicted
+        auto * c = cache.alloc(p_c, 500 * 1024, 0);
+        t.assert_true("alloc c succeeds", c != nullptr);
+        t.assert_equal("two entries remain", (size_t) 2, cache.states.size());
+        t.assert_true("pinned a preserved", &cache.states.front() == a);
+        t.assert_true("c at back", &cache.states.back() == c);
+    });
+
+    t.test("alloc does not erase pinned prefix", [&](testing & t) {
+        server_prompt_cache cache(1, 0);
+        auto p_short = make_prompt(100, 10);
+        auto p_long  = make_prompt(100, 20);
+
+        auto * a = cache.alloc(p_short, 400 * 1024, 0);
+        t.assert_true("alloc short", a != nullptr);
+
+        cache.pinned = a;
+
+        auto * b = cache.alloc(p_long, 400 * 1024, 0);
+        t.assert_true("alloc long", b != nullptr);
+        t.assert_equal("pinned prefix kept", (size_t) 2, cache.states.size());
+        t.assert_true("pinned still front", &cache.states.front() == a);
+    });
+
+    t.test("update skips pinned under size and token limits", [&](testing & t) {
+        server_prompt_cache cache(2, 15);
+        auto p_a = make_prompt(100, 10);
+        auto p_b = make_prompt(200, 10);
+
+        auto * a = cache.alloc(p_a, 600 * 1024, 0);
+        auto * b = cache.alloc(p_b, 600 * 1024, 0);
+        t.assert_true("alloc a", a != nullptr);
+        t.assert_true("alloc b", b != nullptr);
+
+        cache.pinned = a;
+        cache.limit_size = mib;
+        cache.update();
+        t.assert_equal("size limit evicted b only", (size_t) 1, cache.states.size());
+        t.assert_true("pinned a survived size limit", &cache.states.front() == a);
+
+        cache.limit_size = 0;
+        auto * b2 = cache.alloc(p_b, 100 * 1024, 0);
+        t.assert_true("alloc b2", b2 != nullptr);
+        cache.update();
+        t.assert_equal("token limit evicted b2 only", (size_t) 1, cache.states.size());
+        t.assert_true("pinned a survived token limit", &cache.states.front() == a);
+    });
+}
+
 static void test_lora_helpers(testing & t) {
     // only pointer identity is used, never dereferenced
     auto * p0 = reinterpret_cast<llama_adapter_lora *>(0x10);
@@ -1104,6 +1199,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("server_prompt_cache_pin", test_server_prompt_cache_pin);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("decision_escape", test_decision_escape);
