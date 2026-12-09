@@ -235,6 +235,11 @@ llama_context::llama_context(
 
     cparams.ctx_other = nullptr;
 
+    if (params.ctx_other != nullptr && params.ctx_other->ctx_dft_link == nullptr) {
+        ctx_tgt_link = params.ctx_other;
+        ctx_tgt_link->ctx_dft_link = this;
+    }
+
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         if (params.ctx_other == nullptr) {
@@ -638,6 +643,12 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
     qsa_kv_lru.reset();
+    if (ctx_tgt_link != nullptr && ctx_tgt_link->ctx_dft_link == this) {
+        ctx_tgt_link->ctx_dft_link = nullptr;
+    }
+    if (ctx_dft_link != nullptr && ctx_dft_link->ctx_tgt_link == this) {
+        ctx_dft_link->ctx_tgt_link = nullptr;
+    }
 
     if (n_phase_switch > 0) {
         LLAMA_LOG_INFO("%s: %d switches of the compute buffers between the pp and the tg phase, %.2f ms in all\n", __func__, n_phase_switch, t_phase_switch);
@@ -2058,6 +2069,10 @@ void llama_context::release_transient_vram() {
         gf_res_prev_active = nullptr;
         phase_released     = true;
     }
+    // the GPU KV row cache is transient VRAM of the tg phase as well
+    if (qsa_kv_lru && qsa_kv_lru->elastic && qsa_kv_lru->phase_tg) {
+        qsa_kv_lru->set_phase(false);
+    }
     const size_t pool_freed = llama_trim_backend_pools(backend_ptrs);
     if (size0 > 0 || pool_freed > 0) {
         LLAMA_LOG_INFO("%s: released %.2f MiB device compute buffers, trimmed %.2f MiB backend pools\n", __func__, size0/1048576.0, pool_freed/1048576.0);
@@ -2074,6 +2089,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // the compute buffers of the phase of the ubatch
     if (phase_on) {
         const bool tg = ubatch_tg(ubatch, mctx);
+        if (!tg && ctx_dft_link != nullptr && ctx_dft_link->phase_on && ctx_dft_link->phase_tg && !ctx_dft_link->phase_released) {
+            // the draft's tg buffers and row cache would otherwise sit beside this pp phase
+            ctx_dft_link->release_transient_vram();
+        }
         if (qsa_kv_lru && !tg && qsa_kv_lru->phase_tg) {
             for (auto * backend : backend_ptrs) {
                 ggml_backend_synchronize(backend);

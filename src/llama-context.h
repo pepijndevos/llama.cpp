@@ -367,6 +367,11 @@ private:
     llama_moe_cache_ptr moe_cache;
     std::unique_ptr<llama_qsa_kv_lru> qsa_kv_lru;
 
+    // a draft context created against this one (params.ctx_other) and that context: with phase buffers the target's
+    // pp phase releases the draft's transient VRAM, which the draft would otherwise hold through its tg phase
+    llama_context * ctx_dft_link = nullptr;
+    llama_context * ctx_tgt_link = nullptr;
+
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 
