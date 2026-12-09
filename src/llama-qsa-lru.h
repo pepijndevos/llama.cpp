@@ -66,6 +66,7 @@ struct llama_qsa_kv_lru {
         ggml_context_ptr   ctx_state;
         ggml_backend_buffer_ptr buf_state;
         ggml_tensor *      state      = nullptr; // mode 2: the cache state on the GPU, see ggml-cuda/qsa-kv-cache.cu
+        ggml_tensor *      gather     = nullptr; // mode 2: scratch of the prompt row gather (ggml_internal_qsa_kv_gather)
         int64_t            kv_size    = 0;
         const void *       last_k_ptr = nullptr;
 
@@ -224,7 +225,11 @@ struct llama_qsa_kv_lru {
         if (getenv("LLAMA_QWEN4_KV_GPU_DEBUG") && !layers.empty()) {
             size_t free = 0, total = 0;
             ggml_backend_dev_memory(layers.begin()->second->dev, &free, &total);
-            fprintf(stderr, "[qsa_gpu_cache] %s phase: device free %.1f MiB\n", tg ? "tg" : "pp", free/1048576.0);
+            size_t bytes = 0;
+            for (auto & it : layers) {
+                bytes += it.second && it.second->buf ? ggml_backend_buffer_get_size(it.second->buf.get()) : 0;
+            }
+            fprintf(stderr, "[qsa_gpu_cache] %p %s phase: %zu layers, slots %.1f MiB, device free %.1f MiB\n", (void *) this, tg ? "tg" : "pp", layers.size(), bytes/1048576.0, free/1048576.0);
         }
     }
 
@@ -306,11 +311,19 @@ struct llama_qsa_kv_lru {
             ls->ctx_state.reset(ggml_init(gparams));
             ls->state = ggml_new_tensor_1d(ls->ctx_state.get(), GGML_TYPE_I32, gpu_state_size(kv_size));
             ggml_format_name(ls->state, "qsa_lru_state-%d", il);
+            ls->gather = ggml_new_tensor_1d(ls->ctx_state.get(), GGML_TYPE_I32, 2*kv_size + 8);
+            ggml_format_name(ls->gather, "qsa_gather_scratch-%d", il);
             ls->buf_state.reset(ggml_backend_alloc_ctx_tensors_from_buft(ls->ctx_state.get(), ggml_backend_dev_buffer_type(dev)));
             if (!ls->buf_state) {
                 return nullptr;
             }
             ggml_backend_tensor_memset(ls->state, 0, 0, ggml_nbytes(ls->state));
+            {
+                // idle gather scratch: every row unmapped, empty union
+                std::vector<int32_t> init(2*kv_size + 8, 0);
+                std::fill(init.begin(), init.begin() + kv_size, -1);
+                ggml_backend_tensor_set(ls->gather, init.data(), 0, ggml_nbytes(ls->gather));
+            }
             reset_gpu(*ls);
             // with elastic phases the slots get VRAM only in the tg phase, see set_phase
             if (!elastic || phase_tg) {

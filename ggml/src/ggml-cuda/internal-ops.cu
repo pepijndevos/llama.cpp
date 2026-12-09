@@ -45,6 +45,7 @@ struct ggml_cuda_internal_op {
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy", ggml_cuda_internal_saxpy_supported, ggml_cuda_internal_saxpy },
     { "ggml_internal_qsa_kv_cache", ggml_cuda_qsa_kv_cache_supported, ggml_cuda_qsa_kv_cache },
+    { "ggml_internal_qsa_kv_gather", ggml_cuda_qsa_kv_gather_supported, ggml_cuda_qsa_kv_gather },
 };
 
 static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tensor * op) {

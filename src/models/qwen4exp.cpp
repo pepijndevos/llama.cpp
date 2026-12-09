@@ -1555,7 +1555,40 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                     ggml_build_forward_expand(gf, inv);
                 }
             }
-            cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
+            static const bool gather_on = [] {
+                const char * env = getenv("LLAMA_QWEN4_KV_GATHER");
+                return env == nullptr || atoi(env) != 0;
+            }();
+            if (gather_on && gpu_ls != nullptr && dev_backend != nullptr && k->type == v->type && k->ne[0] == v->ne[0] && k->ne[1] == v->ne[1] &&
+                    k->ne[3] == 1 && k->view_offs == 0 && v->view_offs == 0 && k->view_src->nb[1] == v->view_src->nb[1] && ggml_row_size(k->type, k->ne[0])*k->ne[1] == k->view_src->nb[1]) {
+                // gather the union of the selected rows from the device-mapped host K/V, instead of uploading all n_kv rows
+                const int64_t n_u = std::min<int64_t>(ggml_nelements(sel_rows), k->ne[2]);
+                auto gather_op = [&](ggml_tensor * a0, ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, int mode) {
+                    ggml_tensor * args[] = { a0, gpu_ls->gather };
+                    ggml_tensor * res = ggml_custom_4d(ctx0, type, ne0, ne1, ne2, ne3, args, 2, nullptr, 1, const_cast<char *>("ggml_internal_qsa_kv_gather"));
+                    struct {
+                        int64_t host_k;
+                        int64_t host_v;
+                        int32_t n_kv;
+                        int32_t kv_size;
+                        int32_t mode;
+                        int32_t max_req;
+                    } p = { (int64_t) (intptr_t) k->view_src->data, (int64_t) (intptr_t) v->view_src->data,
+                            (int32_t) k->ne[2], (int32_t) gpu_ls->kv_size, mode, 0 };
+                    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &p, sizeof(p));
+                    ggml_backend_sched_set_tensor_backend(sched, res, dev_backend);
+                    return res;
+                };
+                ggml_tensor * mapped = gather_op(sel_rows, GGML_TYPE_I32, sel_rows->ne[0], sel_rows->ne[1], 1, 1, 0);
+                ggml_format_name(mapped, "qsa_gather_rows-%d", il);
+                ggml_tensor * kv_u = gather_op(mapped, k->type, k->ne[0], k->ne[1], n_u, 2, 1);
+                ggml_format_name(kv_u, "qsa_gather_kv-%d", il);
+                ggml_tensor * k_u = ggml_view_4d(ctx0, kv_u, k->ne[0], k->ne[1], n_u, 1, kv_u->nb[1], kv_u->nb[2], kv_u->nb[3], 0);
+                ggml_tensor * v_u = ggml_view_4d(ctx0, kv_u, k->ne[0], k->ne[1], n_u, 1, kv_u->nb[1], kv_u->nb[2], kv_u->nb[3], kv_u->nb[3]);
+                cur = build_attn_mha(q, k_u, v_u, sel, mapped, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
+            } else {
+                cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
+            }
         }
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
     } else {

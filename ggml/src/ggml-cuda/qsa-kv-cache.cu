@@ -262,3 +262,115 @@ void ggml_cuda_qsa_kv_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         host_k, host_v, (char *) kc->data, (char *) vc->data, row_k, row_v, st);
     CUDA_CHECK(cudaGetLastError());
 }
+
+// ggml_internal_qsa_kv_gather: the prompt ubatches attend over the union of the selected rows, gathered from the
+// device-mapped host K/V into a compact buffer, instead of uploading the whole K/V of the layer
+//   mode 0, dst I32 [n_res, n_groups]: the selected rows mapped to their position in the union (-1 past n_kv)
+//   mode 1, dst [row, n_u, 2] of the cache type: K (i3 = 0) and V (i3 = 1) of the union, from the host rows
+// srcs: 0 sel_rows I32 [n_res, n_groups] (mode 0) or the mode 0 node (mode 1, orders the two), 1 scratch I32:
+//       map[kv_size] (-1 when idle), cnt at [kv_size], union rows from [kv_size + 8]
+// mode 1 returns the scratch to idle, so the two nodes come in pairs
+
+static __global__ void qsa_gather_mark_kernel(const int32_t * sel, const int64_t n_res, const int64_t n, const int64_t sel_nb1,
+        int32_t * map, int32_t * cnt, int32_t * urow, const int n_kv) {
+    const int64_t e = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (e >= n) {
+        return;
+    }
+    const int32_t row = sel[(e/n_res)*sel_nb1 + e%n_res];
+    if (row < 0 || row >= n_kv) {
+        return;
+    }
+    if (atomicCAS(&map[row], -1, -2) == -1) {
+        const int32_t s = atomicAdd(cnt, 1);
+        urow[s]  = row;
+        map[row] = s;
+    }
+}
+
+static __global__ void qsa_gather_map_kernel(const int32_t * sel, const int64_t n_res, const int64_t n, const int64_t sel_nb1,
+        const int32_t * map, int32_t * dst, const int n_kv) {
+    const int64_t e = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (e >= n) {
+        return;
+    }
+    const int32_t row = sel[(e/n_res)*sel_nb1 + e%n_res];
+    dst[e] = row < 0 || row >= n_kv ? -1 : map[row];
+}
+
+// one warp per union row; row 0 is zeroed when the union is empty, the -1 entries read it
+static __global__ void qsa_gather_fill_kernel(const char * host_k, const char * host_v, char * dst_k, char * dst_v, const int64_t row_sz,
+        const int32_t * cnt, const int32_t * urow) {
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int r    = blockIdx.x*QSA_KV_FILL_ROWS + threadIdx.x/WARP_SIZE;
+    const int n    = *cnt;
+    if (r >= n) {
+        if (r == 0) {
+            for (int64_t i = lane; i < row_sz; i += WARP_SIZE) {
+                dst_k[i] = 0;
+                dst_v[i] = 0;
+            }
+        }
+        return;
+    }
+    const int64_t row = urow[r];
+    qsa_copy_row(dst_k + r*row_sz, host_k + row*row_sz, row_sz, lane, WARP_SIZE);
+    qsa_copy_row(dst_v + r*row_sz, host_v + row*row_sz, row_sz, lane, WARP_SIZE);
+}
+
+static __global__ void qsa_gather_reset_kernel(int32_t * map, const int32_t * cnt, const int32_t * urow, const int64_t n_u) {
+    const int64_t r = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (r < n_u && r < *cnt) {
+        map[urow[r]] = -1;
+    }
+}
+
+static __global__ void qsa_gather_clear_kernel(int32_t * cnt) {
+    *cnt = 0;
+}
+
+bool ggml_cuda_qsa_kv_gather_supported(const ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * scr  = op->src[1];
+    if (src0 == nullptr || scr == nullptr || src0->type != GGML_TYPE_I32 || scr->type != GGML_TYPE_I32 || !ggml_is_contiguous(scr)) {
+        return false;
+    }
+    return op->type == GGML_TYPE_I32 || ggml_is_contiguous(op);
+}
+
+void ggml_cuda_qsa_kv_gather(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    qsa_kv_op_params p;
+    memcpy(&p, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(p));
+
+    const ggml_tensor * src0 = dst->src[0];
+    int32_t * scr  = (int32_t *) dst->src[1]->data;
+    int32_t * map  = scr;
+    int32_t * cnt  = scr + p.kv_size;
+    int32_t * urow = scr + p.kv_size + 8;
+    GGML_ASSERT(ggml_nelements(dst->src[1]) >= 2*(int64_t) p.kv_size + 8);
+
+    cudaStream_t stream = ctx.stream();
+
+    if (p.mode == 0) {
+        GGML_ASSERT(src0->nb[0] == sizeof(int32_t) && ggml_is_contiguous(dst));
+        const int64_t n_res = src0->ne[0];
+        const int64_t n     = n_res*ggml_nrows(src0);
+        const int     nb    = (int) ((n + 255)/256);
+        qsa_gather_mark_kernel<<<nb, 256, 0, stream>>>((const int32_t *) src0->data, n_res, n, src0->nb[1]/sizeof(int32_t), map, cnt, urow, p.n_kv);
+        qsa_gather_map_kernel<<<nb, 256, 0, stream>>>((const int32_t *) src0->data, n_res, n, src0->nb[1]/sizeof(int32_t), map, (int32_t *) dst->data, p.n_kv);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    const int64_t n_u    = dst->ne[2];
+    const int64_t row_sz = dst->nb[2];
+    GGML_ASSERT(dst->ne[3] == 2 && dst->nb[3] == n_u*row_sz && n_u <= p.kv_size);
+    char * dst_k = (char *) dst->data;
+    char * dst_v = dst_k + dst->nb[3];
+
+    qsa_gather_fill_kernel<<<(unsigned) ((n_u + QSA_KV_FILL_ROWS - 1)/QSA_KV_FILL_ROWS), QSA_KV_FILL_ROWS*WARP_SIZE, 0, stream>>>(
+        (const char *) (intptr_t) p.host_k, (const char *) (intptr_t) p.host_v, dst_k, dst_v, row_sz, cnt, urow);
+    qsa_gather_reset_kernel<<<(unsigned) ((n_u + 255)/256), 256, 0, stream>>>(map, cnt, urow, n_u);
+    qsa_gather_clear_kernel<<<1, 1, 0, stream>>>(cnt);
+    CUDA_CHECK(cudaGetLastError());
+}
