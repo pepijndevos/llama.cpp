@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -163,6 +164,11 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    const bool host_mapped = [&]() {
+        const char * env = getenv("LLAMA_QWEN4_KV_HOST");
+        return !offload && !is_indexer && env != nullptr && atoi(env) >= 2;
+    }();
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -219,6 +225,13 @@ llama_kv_cache::llama_kv_cache(
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+        } else if (host_mapped) {
+            // LLAMA_QWEN4_KV_HOST=2: pinned host memory that the layer's GPU reads and writes directly
+            auto * dev = model.dev_layer(il);
+            if (auto * hbuft = ggml_backend_dev_host_buffer_type(dev)) {
+                buft = hbuft;
+                dev_name = ggml_backend_buft_name(hbuft);
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);

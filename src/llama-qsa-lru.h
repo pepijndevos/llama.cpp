@@ -63,6 +63,10 @@ struct llama_qsa_kv_lru {
         ggml_backend_buffer_ptr buf;
         ggml_tensor *      k_gpu      = nullptr;
         ggml_tensor *      v_gpu      = nullptr;
+        ggml_context_ptr   ctx_state;
+        ggml_backend_buffer_ptr buf_state;
+        ggml_tensor *      state      = nullptr; // mode 2: the cache state on the GPU, see ggml-cuda/qsa-kv-cache.cu
+        int64_t            kv_size    = 0;
         const void *       last_k_ptr = nullptr;
 
         std::vector<int32_t>  row_to_slot;
@@ -106,12 +110,128 @@ struct llama_qsa_kv_lru {
         }
     };
 
+    // the GPU cache: state header, slot_to_row, stamp, row_to_slot, miss_slot, miss_row
+    static constexpr int64_t GPU_HDR = 8;
+
     int32_t n_slots = 0;
+    int32_t min_age = 0; // LLAMA_QWEN4_KV_GPU_AGE: mode 2 evicts the slots used in the last min_age steps last
+    int     mode    = 1; // LLAMA_QWEN4_KV_HOST: 1 = LRU planned on the host, 2 = LRU on the GPU over device-mapped host KV
     std::map<int, std::unique_ptr<layer_state>> layers;
     std::unordered_map<ggml_backend_dev_t, stage_buf> k_stages;
     std::unordered_map<ggml_backend_dev_t, stage_buf> v_stages;
 
-    explicit llama_qsa_kv_lru(int32_t slots) : n_slots(slots) {}
+    ~llama_qsa_kv_lru() {
+        if (mode != 2) {
+            return;
+        }
+        uint64_t n_lookup = 0;
+        uint64_t n_miss   = 0;
+        for (auto & it : layers) {
+            if (it.second && it.second->state) {
+                int32_t hdr[GPU_HDR];
+                ggml_backend_tensor_get(it.second->state, hdr, 0, sizeof(hdr));
+                uint64_t a, b;
+                memcpy(&a, hdr + 4, sizeof(a));
+                memcpy(&b, hdr + 6, sizeof(b));
+                n_lookup += a;
+                n_miss   += b;
+            }
+        }
+        if (n_lookup > 0) {
+            fprintf(stderr, "[qsa_gpu_cache] %d slots/layer, %zu layers: lookups = %llu, misses = %llu, hit rate = %.2f%%\n", n_slots, layers.size(),
+                    (unsigned long long) n_lookup, (unsigned long long) n_miss, 100.0*(1.0 - (double) n_miss/(double) n_lookup));
+        }
+    }
+
+    explicit llama_qsa_kv_lru(int32_t slots) : n_slots(slots), mode(env_mode()) {
+        if (const char * e = std::getenv("LLAMA_QWEN4_KV_GPU_AGE")) {
+            min_age = std::atoi(e);
+        }
+        if (mode == 2 && n_slots < 1024) {
+            n_slots = 1024; // the plan kernel scans 1024 slots at a time
+        }
+    }
+
+    static int env_mode() {
+        const char * host_env = std::getenv("LLAMA_QWEN4_KV_HOST");
+        return host_env ? std::atoi(host_env) : 0;
+    }
+
+    int64_t gpu_state_size(int64_t kv_size) const {
+        return GPU_HDR + 2*(int64_t) n_slots + kv_size + 2*(int64_t) n_slots;
+    }
+
+    // drop all cached rows, e.g. after the host KV was written outside of the graphs
+    void reset_gpu(layer_state & ls) {
+        if (ls.state == nullptr) {
+            return;
+        }
+        std::vector<int32_t> init(gpu_state_size(ls.kv_size), 0);
+        if (ls.kv_size > 0 && ls.buf) {
+            ggml_backend_tensor_get(ls.state, init.data() + 4, 4*sizeof(int32_t), 4*sizeof(int32_t)); // keep the stats
+        }
+        init[3] = min_age;
+        std::fill(init.begin() + GPU_HDR, init.begin() + GPU_HDR + n_slots, -1);
+        std::fill(init.begin() + GPU_HDR + 2*n_slots, init.begin() + GPU_HDR + 2*n_slots + ls.kv_size, -1);
+        ggml_backend_tensor_set(ls.state, init.data(), 0, init.size()*sizeof(int32_t));
+    }
+
+    // mode 2 with --phase-buffers: the slots use the VRAM that the pp phase frees, so they exist only in the tg phase
+    bool elastic  = false;
+    bool phase_tg = true;
+
+    // zeroed, so that the masked rows (-1 reads slot 0) are finite
+    bool alloc_cache(layer_state & ls) {
+        ls.k_gpu->data = nullptr; ls.k_gpu->buffer = nullptr;
+        ls.v_gpu->data = nullptr; ls.v_gpu->buffer = nullptr;
+        ls.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ls.ctx.get(), ggml_backend_dev_buffer_type(ls.dev)));
+        if (!ls.buf) {
+            park_cache(ls);
+            return false;
+        }
+        ggml_backend_buffer_clear(ls.buf.get(), 0);
+        reset_gpu(ls);
+        return true;
+    }
+
+    // no VRAM: the tensors point at the state, no graph of this phase reads them
+    void park_cache(layer_state & ls) {
+        ls.buf.reset();
+        for (ggml_tensor * t : { ls.k_gpu, ls.v_gpu }) {
+            t->buffer = ls.state->buffer;
+            t->data   = ls.state->data;
+        }
+    }
+
+    // called before the pp compute buffers grow and after the tg ones shrink
+    void set_phase(bool tg) {
+        if (!elastic || mode != 2 || tg == phase_tg) {
+            return;
+        }
+        phase_tg = tg;
+        for (auto & it : layers) {
+            if (!it.second || !it.second->state) {
+                continue;
+            }
+            if (tg) {
+                if (!alloc_cache(*it.second)) {
+                    GGML_ABORT("QSA GPU KV cache: out of VRAM for %d slots/layer, lower LLAMA_QWEN4_KV_LRU", n_slots);
+                }
+            } else {
+                park_cache(*it.second);
+            }
+        }
+    }
+
+    void reset_all() {
+        for (auto & it : layers) {
+            if (it.second && it.second->state) {
+                reset_gpu(*it.second);
+            } else if (it.second) {
+                it.second->reset_entries();
+            }
+        }
+    }
 
     static int32_t env_slots(uint32_t n_ctx) {
         const char * host_env = std::getenv("LLAMA_QWEN4_KV_HOST");
@@ -143,13 +263,14 @@ struct llama_qsa_kv_lru {
             ggml_type          type_v,
             int64_t            n_embd_head,
             int64_t            n_head_kv,
-            ggml_backend_dev_t dev) {
+            ggml_backend_dev_t dev,
+            int64_t            kv_size = 0) {
         if (n_slots <= 0 || dev == nullptr) {
             return nullptr;
         }
         auto & ptr = layers[il];
         if (ptr) {
-            if (ptr->dev == dev &&
+            if (ptr->dev == dev && ptr->kv_size == (mode == 2 ? kv_size : 0) &&
                 ptr->k_gpu->type == type_k && ptr->v_gpu->type == type_v &&
                 ptr->k_gpu->ne[0] == n_embd_head && ptr->k_gpu->ne[1] == n_head_kv) {
                 return ptr.get();
@@ -173,6 +294,30 @@ struct llama_qsa_kv_lru {
         ls->v_gpu = ggml_new_tensor_4d(ls->ctx.get(), type_v, n_embd_head, n_head_kv, n_slots, 1);
         ggml_format_name(ls->k_gpu, "qsa_lru_k-%d", il);
         ggml_format_name(ls->v_gpu, "qsa_lru_v-%d", il);
+
+        if (mode == 2) {
+            GGML_ASSERT(kv_size > 0);
+            ls->kv_size = kv_size;
+            ls->ctx_state.reset(ggml_init(gparams));
+            ls->state = ggml_new_tensor_1d(ls->ctx_state.get(), GGML_TYPE_I32, gpu_state_size(kv_size));
+            ggml_format_name(ls->state, "qsa_lru_state-%d", il);
+            ls->buf_state.reset(ggml_backend_alloc_ctx_tensors_from_buft(ls->ctx_state.get(), ggml_backend_dev_buffer_type(dev)));
+            if (!ls->buf_state) {
+                return nullptr;
+            }
+            ggml_backend_tensor_memset(ls->state, 0, 0, ggml_nbytes(ls->state));
+            reset_gpu(*ls);
+            // with elastic phases the slots get VRAM only in the tg phase, see set_phase
+            if (!elastic || phase_tg) {
+                if (!alloc_cache(*ls)) {
+                    return nullptr;
+                }
+            } else {
+                park_cache(*ls);
+            }
+            ptr = std::move(ls);
+            return ptr.get();
+        }
 
         ls->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ls->ctx.get(), ggml_backend_dev_buffer_type(dev)));
         if (!ls->buf) {

@@ -844,6 +844,17 @@ void llama_context::sched_reserve() {
         phase_tg       = false;
         phase_released = false;
 
+        // the GPU KV row cache of LLAMA_QWEN4_KV_HOST=2 takes the VRAM of the pp compute buffers in the tg phase
+        if (qsa_kv_lru) {
+            for (auto * backend : backend_ptrs) {
+                ggml_backend_synchronize(backend);
+            }
+            qsa_kv_lru->elastic = phase_on;
+            if (phase_on) {
+                qsa_kv_lru->set_phase(false);
+            }
+        }
+
         phase_size_pp.assign(backend_ptrs.size(), SIZE_MAX);
         phase_size_tg.assign(backend_ptrs.size(), SIZE_MAX);
         if (phase_on) {
@@ -1139,6 +1150,11 @@ bool llama_context::memory_update(bool optimize) {
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+        }
+
+        // shifts and copies move the host KV rows
+        if (qsa_kv_lru) {
+            qsa_kv_lru->reset_all();
         }
     }
 
@@ -2057,7 +2073,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the compute buffers of the phase of the ubatch
     if (phase_on) {
-        phase_set(ubatch_tg(ubatch, mctx));
+        const bool tg = ubatch_tg(ubatch, mctx);
+        if (qsa_kv_lru && !tg && qsa_kv_lru->phase_tg) {
+            for (auto * backend : backend_ptrs) {
+                ggml_backend_synchronize(backend);
+            }
+            qsa_kv_lru->set_phase(false);
+        }
+        phase_set(tg);
+        if (qsa_kv_lru && tg) {
+            qsa_kv_lru->set_phase(true);
+        }
     }
 
     auto * res = get_gf_res_prev();
@@ -4443,6 +4469,11 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         memory->state_read(io);
     }
 
+    // the host KV changed outside of the graphs
+    if (qsa_kv_lru) {
+        qsa_kv_lru->reset_all();
+    }
+
     return io.n_bytes();
 }
 
@@ -4457,6 +4488,10 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
         memory->state_read(io, seq_id, flags);
+    }
+
+    if (qsa_kv_lru) {
+        qsa_kv_lru->reset_all();
     }
 
     return io.n_bytes();

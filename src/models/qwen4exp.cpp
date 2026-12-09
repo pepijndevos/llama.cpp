@@ -1402,28 +1402,76 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
 
+    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+
+    // LLAMA_QWEN4_KV_HOST=2: the host K/V is device-mapped and a GPU-managed row cache serves the decode steps
+    llama_qsa_kv_lru::layer_state * gpu_ls = nullptr;
+    if (host_kv && dev_backend != nullptr && qsa_kv_lru != nullptr && qsa_kv_lru->mode == 2 && k->view_src != nullptr) {
+        gpu_ls = qsa_kv_lru->get_or_init_layer(il, k->type, v->type, k->ne[0], k->ne[1], model.dev_layer(il), k->view_src->ne[1]);
+    }
+    // the slots have VRAM only in the tg phase of elastic phase buffers (see llama_qsa_kv_lru::set_phase)
+    const bool gpu_decode = gpu_ls != nullptr && gpu_ls->buf != nullptr && sel_rows != nullptr && n_group == 1 && k->ne[3] == 1 &&
+        sel_rows->ne[0]*sel_rows->ne[1] < gpu_ls->n_slots && v->nb[1]*v->ne[1] == v->nb[2];
+
+    // the host pointers of the K/V rows go in the op params: as sources, the scheduler would copy them to the GPU
+    // the v_idxs input is a source only so that it is allocated (set_input writes it)
+    auto gpu_cache_op = [&](ggml_tensor * sel_in, ggml_tensor * k_new, ggml_tensor * v_new, ggml_tensor * idxs, int mode) {
+        ggml_tensor * args[] = { sel_in, k_new, v_new, idxs, gpu_ls->state, gpu_ls->k_gpu, gpu_ls->v_gpu, mode == 0 ? inp->get_v_idxs() : nullptr };
+        ggml_tensor * res = ggml_custom_4d(ctx0, GGML_TYPE_I32, sel_in ? sel_in->ne[0] : 1, sel_in ? sel_in->ne[1] : 1, 1, 1,
+                args, 8, nullptr, 1, const_cast<char *>("ggml_internal_qsa_kv_cache"));
+        struct {
+            int64_t host_k;
+            int64_t host_v;
+            int32_t n_kv;
+            int32_t kv_size;
+            int32_t mode;
+            int32_t max_req;
+        } p = { (int64_t) (intptr_t) k->view_src->data, (int64_t) (intptr_t) v->view_src->data,
+                (int32_t) k->ne[2], (int32_t) gpu_ls->kv_size, mode, gpu_ls->n_slots };
+        static_assert(sizeof(p) <= (GGML_MAX_OP_PARAMS/sizeof(int32_t) - GGML_INTERNAL_OP_PARAMS)*sizeof(int32_t), "op params");
+        memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &p, sizeof(p));
+        ggml_backend_sched_set_tensor_backend(sched, res, dev_backend);
+        return res;
+    };
+
     // store to KV cache
     ggml_tensor * k_idxs_node = inp->get_k_idxs();
     ggml_tensor * cpy_k_node  = nullptr;
     ggml_tensor * cpy_v_node  = nullptr;
-    {
+    ggml_tensor * gpu_mapped  = nullptr;
+    if (gpu_decode) {
+        // quantize the new rows on the GPU, the cache op writes them to the host rows and to their cached copies
+        const int64_t n_new = k_cur->ne[2];
+        ggml_tensor * k_new = ggml_cpy(ctx0, ggml_cont(ctx0, k_cur), ggml_new_tensor_2d(ctx0, k->type, k->ne[0]*k->ne[1], n_new));
+        ggml_tensor * v_new = ggml_cpy(ctx0, ggml_cont(ctx0, v_cur), ggml_new_tensor_2d(ctx0, v->type, v->ne[0]*v->ne[1], n_new));
+        gpu_mapped = gpu_cache_op(sel_rows, k_new, v_new, k_idxs_node, 0);
+        ggml_format_name(gpu_mapped, "qsa_gpu_rows-%d", il);
+        ggml_build_forward_expand(gf, gpu_mapped);
+    } else {
         const auto & v_idxs = inp->get_v_idxs();
 
         cpy_k_node = mctx_cur->cpy_k(ctx0, k_cur, k_idxs_node, il);
         cpy_v_node = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
         ggml_build_forward_expand(gf, cpy_k_node);
         ggml_build_forward_expand(gf, cpy_v_node);
-    }
 
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+        if (gpu_ls != nullptr) {
+            // the host writes these rows: drop them from the GPU cache
+            ggml_tensor * inv = gpu_cache_op(nullptr, nullptr, nullptr, k_idxs_node, 1);
+            ggml_format_name(inv, "qsa_gpu_inv-%d", il);
+            ggml_build_forward_expand(gf, inv);
+        }
+    }
 
     ggml_tensor * cur = nullptr;
     if (sel_rows) {
         // one slice per group of tokens over the group's list of cells, K/V are shared by the slices
         GGML_ASSERT(k->ne[3] == 1);
 
-        if (host_kv && n_group == 1 && dev_backend != nullptr) {
+        if (gpu_decode) {
+            cur = build_attn_mha(q, gpu_ls->k_gpu, gpu_ls->v_gpu, sel, gpu_mapped, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
+        } else if (host_kv && n_group == 1 && dev_backend != nullptr) {
             GGML_ASSERT(v->nb[1] <= v->nb[2]);
 
             const int64_t n_res    = sel_rows->ne[0];
@@ -1433,7 +1481,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             const int64_t n_u_max  = std::max<int64_t>(1, std::min<int64_t>(n_kv, std::min<int64_t>(n_total, std::max<int64_t>(n_sel, 1) * n_groups)));
 
             llama_qsa_kv_lru::layer_state * ls = nullptr;
-            if (qsa_kv_lru != nullptr && n_u_max <= qsa_kv_lru->n_slots) {
+            if (qsa_kv_lru != nullptr && qsa_kv_lru->mode != 2 && n_u_max <= qsa_kv_lru->n_slots) {
                 ls = qsa_kv_lru->get_or_init_layer(il, k->type, v->type, k->ne[0], k->ne[1], model.dev_layer(il));
             }
 
@@ -1451,7 +1499,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
                 cur = build_attn_mha(q, ls->k_gpu, ls->v_gpu, sel, mapped_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
             } else {
-                if (qsa_kv_lru != nullptr) {
+                if (qsa_kv_lru != nullptr && qsa_kv_lru->mode != 2) {
                     if (auto * inv_ls = qsa_kv_lru->find_layer(il)) {
                         ggml_tensor * inv_args[] = { k_idxs_node, cpy_k_node, cpy_v_node };
                         ggml_tensor * inv = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1,
@@ -1496,7 +1544,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 cur = build_attn_mha(q, k_u, v_u, sel, mapped_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, dev_backend);
             }
         } else {
-            if (host_kv && qsa_kv_lru != nullptr) {
+            if (host_kv && qsa_kv_lru != nullptr && qsa_kv_lru->mode != 2) {
                 if (auto * inv_ls = qsa_kv_lru->find_layer(il)) {
                     ggml_tensor * inv_args[] = { k_idxs_node, cpy_k_node, cpy_v_node };
                     ggml_tensor * inv = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1,
