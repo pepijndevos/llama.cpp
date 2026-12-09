@@ -221,6 +221,11 @@ struct llama_qsa_kv_lru {
                 park_cache(*it.second);
             }
         }
+        if (getenv("LLAMA_QWEN4_KV_GPU_DEBUG") && !layers.empty()) {
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(layers.begin()->second->dev, &free, &total);
+            fprintf(stderr, "[qsa_gpu_cache] %s phase: device free %.1f MiB\n", tg ? "tg" : "pp", free/1048576.0);
+        }
     }
 
     void reset_all() {
