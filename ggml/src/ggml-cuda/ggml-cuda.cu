@@ -3187,6 +3187,50 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     return cgraph->nodes[0];
 }
 
+// GGML_CUDA_OP_PROFILE=N (with GGML_CUDA_DISABLE_GRAPHS=1): synchronous per-node timings, printed every N graph_compute calls
+// (one call per scheduler split), keyed by op and node name without the layer number
+static std::map<std::string, std::pair<int64_t, int64_t>> ggml_cuda_op_prof;
+static int64_t ggml_cuda_op_prof_graphs = 0;
+
+static void ggml_cuda_op_profile_add(const ggml_tensor * node, int64_t us) {
+    std::string key = ggml_op_desc(node);
+    std::string name = node->name;
+    // drop the layer numbers: "attn_k-12" -> "attn_k"
+    const size_t dash = name.find_last_of('-');
+    if (dash != std::string::npos && dash + 1 < name.size() && isdigit((unsigned char) name[dash + 1])) {
+        name = name.substr(0, dash);
+    }
+    if (name.rfind(" (", 0) == std::string::npos) {
+        key += " " + name;
+    }
+    if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+        key += std::string(" ") + ggml_type_name(node->src[0]->type);
+    }
+    auto & e = ggml_cuda_op_prof[key];
+    e.first += us;
+    e.second += 1;
+}
+
+static void ggml_cuda_op_profile_graph_done() {
+    static const int window = getenv("GGML_CUDA_OP_PROFILE") ? std::max(1, atoi(getenv("GGML_CUDA_OP_PROFILE"))) : 0;
+    if (window == 0 || ++ggml_cuda_op_prof_graphs < window) {
+        return;
+    }
+    std::vector<std::pair<int64_t, std::string>> v;
+    int64_t total = 0;
+    for (auto & it : ggml_cuda_op_prof) {
+        v.push_back({ it.second.first, it.first + " x" + std::to_string(it.second.second / ggml_cuda_op_prof_graphs) });
+        total += it.second.first;
+    }
+    std::sort(v.rbegin(), v.rend());
+    fprintf(stderr, "[op_profile] %lld graphs, %.3f ms/graph\n", (long long) ggml_cuda_op_prof_graphs, total/1000.0/ggml_cuda_op_prof_graphs);
+    for (size_t i = 0; i < v.size() && i < 30; ++i) {
+        fprintf(stderr, "[op_profile] %8.3f ms/graph %5.1f%%  %s\n", v[i].first/1000.0/ggml_cuda_op_prof_graphs, 100.0*v[i].first/total, v[i].second.c_str());
+    }
+    ggml_cuda_op_prof.clear();
+    ggml_cuda_op_prof_graphs = 0;
+}
+
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     bool res = false;
 
@@ -3519,7 +3563,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                static const bool op_prof = getenv("GGML_CUDA_OP_PROFILE") != nullptr;
+                int64_t op_t0 = 0;
+                if (op_prof) {
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                    op_t0 = ggml_time_us();
+                }
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (op_prof) {
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                    ggml_cuda_op_profile_add(node, ggml_time_us() - op_t0);
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -3548,6 +3602,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
         } else {
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
+            ggml_cuda_op_profile_graph_done();
         }
     }
 
